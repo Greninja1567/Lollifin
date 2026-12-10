@@ -37,6 +37,7 @@ data class PlayerPlaybackState(
     val durationMs: Long = 0L,
     val bufferedPositionMs: Long = 0L,
     val isBuffering: Boolean = false,
+    val isEnded: Boolean = false,
     val audioTracks: List<PlayerTrackInfo> = emptyList(),
     val subtitleTracks: List<PlayerTrackInfo> = emptyList(),
     val error: PlayerPlaybackError? = null,
@@ -72,6 +73,7 @@ interface PlayerBackend {
     fun setSubtitleTrack(trackIndex: Int?) // null para desactivar
     fun setResolution(maxHeight: Int?, label: String = "Automática (Original)")
     fun clearError()
+    fun resetForNewPlayback(startPositionMs: Long = 0L)
     fun release()
 }
 
@@ -256,14 +258,7 @@ class Media3PlayerBackend(context: Context) : PlayerBackend {
         targetSubtitleLanguage = preferredSubtitleLanguage
         isSubtitleDisabledExplicitly = isSubtitleDisabled
         hasAppliedInitialTracks = false
-        stopPositionPolling()
-        _state.value = _state.value.copy(
-            isPlaying = false,
-            currentPositionMs = startPositionMs.coerceAtLeast(0L),
-            durationMs = 0L,
-            bufferedPositionMs = 0L,
-            error = null
-        )
+        resetForNewPlayback(startPositionMs)
 
         // Configuración inicial de selección de pistas
         var paramsBuilder = exoPlayer.trackSelectionParameters.buildUpon()
@@ -375,7 +370,8 @@ class Media3PlayerBackend(context: Context) : PlayerBackend {
         exoPlayer.seekTo(clamped)
         _state.value = _state.value.copy(
             currentPositionMs = clamped,
-            bufferedPositionMs = exoPlayer.bufferedPosition.coerceAtLeast(0L)
+            bufferedPositionMs = exoPlayer.bufferedPosition.coerceAtLeast(0L),
+            isEnded = false
         )
     }
 
@@ -449,6 +445,19 @@ class Media3PlayerBackend(context: Context) : PlayerBackend {
         _state.value = _state.value.copy(error = null)
     }
 
+    override fun resetForNewPlayback(startPositionMs: Long) {
+        stopPositionPolling()
+        _state.value = _state.value.copy(
+            isPlaying = false,
+            isBuffering = true,
+            isEnded = false,
+            currentPositionMs = startPositionMs.coerceAtLeast(0L),
+            durationMs = 0L,
+            bufferedPositionMs = 0L,
+            error = null
+        )
+    }
+
     private fun updatePositionState() {
         val dur = exoPlayer.duration
         _state.value = _state.value.copy(
@@ -456,7 +465,8 @@ class Media3PlayerBackend(context: Context) : PlayerBackend {
             currentPositionMs = exoPlayer.currentPosition.coerceAtLeast(0L),
             durationMs = if (dur > 0L) dur else _state.value.durationMs,
             bufferedPositionMs = exoPlayer.bufferedPosition.coerceAtLeast(0L),
-            isBuffering = exoPlayer.playbackState == Player.STATE_BUFFERING
+            isBuffering = exoPlayer.playbackState == Player.STATE_BUFFERING,
+            isEnded = exoPlayer.playbackState == Player.STATE_ENDED
         )
     }
 
@@ -471,6 +481,7 @@ class Media3PlayerBackend(context: Context) : PlayerBackend {
             durationMs = if (dur > 0L) dur else _state.value.durationMs,
             bufferedPositionMs = exoPlayer.bufferedPosition.coerceAtLeast(0L),
             isBuffering = exoPlayer.playbackState == Player.STATE_BUFFERING,
+            isEnded = exoPlayer.playbackState == Player.STATE_ENDED,
             videoWidth = if (vFormat != null && vFormat.width > 0) vFormat.width else _state.value.videoWidth,
             videoHeight = if (vFormat != null && vFormat.height > 0) vFormat.height else _state.value.videoHeight,
             videoFrameRate = if (vFormat != null && vFormat.frameRate > 0) vFormat.frameRate else _state.value.videoFrameRate,

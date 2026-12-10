@@ -3,6 +3,7 @@ package com.lollifin.app.data.preferences
 import android.content.Context
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
@@ -70,6 +71,8 @@ data class UserSettings(
     val liveTvMode: LiveTvModeOption = LiveTvModeOption.SMART_TV,
     val directPlaySubtitles: Boolean = true,
     val episodeViewMode: EpisodeViewMode = EpisodeViewMode.CAROUSEL,
+    val autoPlayNextEpisode: Boolean = true,
+    val nextEpisodeCountdownSeconds: Int = 15,
     val savedAccounts: List<SavedUserAccount> = emptyList(),
     val lastActiveTimestampMs: Long = 0L
 )
@@ -126,6 +129,8 @@ class UserPreferencesRepository(private val context: Context) {
         val LIVE_TV_MODE = stringPreferencesKey("live_tv_mode")
         val DIRECT_PLAY_SUBTITLES = booleanPreferencesKey("direct_play_subtitles")
         val EPISODE_VIEW_MODE = stringPreferencesKey("episode_view_mode")
+        val AUTO_PLAY_NEXT_EPISODE = booleanPreferencesKey("auto_play_next_episode")
+        val NEXT_EPISODE_COUNTDOWN_SECONDS = intPreferencesKey("next_episode_countdown_seconds")
         val SAVED_ACCOUNTS = stringPreferencesKey("saved_accounts_json")
         val LAST_ACTIVE_TIMESTAMP_MS = longPreferencesKey("last_active_timestamp_ms")
     }
@@ -179,6 +184,8 @@ class UserPreferencesRepository(private val context: Context) {
             liveTvMode = try { LiveTvModeOption.valueOf(liveTvString) } catch (e: Exception) { LiveTvModeOption.SMART_TV },
             directPlaySubtitles = preferences[Keys.DIRECT_PLAY_SUBTITLES] ?: true,
             episodeViewMode = try { EpisodeViewMode.valueOf(episodeViewString) } catch (e: Exception) { EpisodeViewMode.CAROUSEL },
+            autoPlayNextEpisode = preferences[Keys.AUTO_PLAY_NEXT_EPISODE] ?: true,
+            nextEpisodeCountdownSeconds = (preferences[Keys.NEXT_EPISODE_COUNTDOWN_SECONDS] ?: 15).coerceIn(5, 60),
             savedAccounts = syncedAccounts,
             lastActiveTimestampMs = preferences[Keys.LAST_ACTIVE_TIMESTAMP_MS] ?: 0L
         )
@@ -296,6 +303,18 @@ class UserPreferencesRepository(private val context: Context) {
     suspend fun setEpisodeViewMode(mode: EpisodeViewMode) {
         context.dataStore.edit { preferences ->
             preferences[Keys.EPISODE_VIEW_MODE] = mode.name
+        }
+    }
+
+    suspend fun setAutoPlayNextEpisode(enabled: Boolean) {
+        context.dataStore.edit { preferences ->
+            preferences[Keys.AUTO_PLAY_NEXT_EPISODE] = enabled
+        }
+    }
+
+    suspend fun setNextEpisodeCountdownSeconds(seconds: Int) {
+        context.dataStore.edit { preferences ->
+            preferences[Keys.NEXT_EPISODE_COUNTDOWN_SECONDS] = seconds.coerceIn(5, 60)
         }
     }
 

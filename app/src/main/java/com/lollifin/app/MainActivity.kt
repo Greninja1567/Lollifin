@@ -3,9 +3,7 @@ package com.lollifin.app
 import android.content.Context
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
-import android.os.Build
 import android.os.Bundle
-import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
@@ -123,17 +121,6 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
-            setShowWhenLocked(true)
-            setTurnScreenOn(true)
-        } else {
-            @Suppress("DEPRECATION")
-            window.addFlags(
-                WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or
-                WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON
-            )
-        }
 
         val app = application as LollifinApp
         val preferencesRepo = app.preferencesRepository
@@ -809,6 +796,8 @@ class MainActivity : ComponentActivity() {
                             theme = userSettings.theme,
                             playlist = screen.playlist,
                             initialPlaylistIndex = screen.playlistIndex,
+                            autoPlayNextEpisode = userSettings.autoPlayNextEpisode,
+                            nextEpisodeCountdownSeconds = userSettings.nextEpisodeCountdownSeconds,
                             apiClient = apiClient,
                             onClose = {
                                 currentScreen = returnScreen
@@ -834,6 +823,12 @@ class MainActivity : ComponentActivity() {
                             },
                             onSelectLiveTvMode = { liveTvOption ->
                                 scope.launch { preferencesRepo.setLiveTvMode(liveTvOption) }
+                            },
+                            onToggleAutoPlayNextEpisode = { enabled ->
+                                scope.launch { preferencesRepo.setAutoPlayNextEpisode(enabled) }
+                            },
+                            onSelectNextEpisodeCountdown = { seconds ->
+                                scope.launch { preferencesRepo.setNextEpisodeCountdownSeconds(seconds) }
                             },
                             onLogout = { performLogout() },
                             onBack = { currentScreen = Screen.Home }

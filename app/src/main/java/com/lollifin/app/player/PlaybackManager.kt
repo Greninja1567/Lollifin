@@ -62,6 +62,7 @@ class PlaybackManager(
         lastSubtitleLanguage = subtitleLanguage
         lastIsSubtitleDisabled = isSubtitleDisabled
         hasAttemptedTranscodeFallback = false
+        player.resetForNewPlayback(startPositionMs)
 
         executePlayback(
             startPositionMs = startPositionMs,
@@ -261,7 +262,7 @@ class PlaybackManager(
         }
     }
 
-    fun stopPlayback() {
+    fun stopPlayback(releasePlayer: Boolean = true) {
         progressReportingJob?.cancel()
         errorMonitoringJob?.cancel()
         val state = player.state.value
@@ -278,7 +279,9 @@ class PlaybackManager(
             apiClient.reportPlaybackStopped(serverUrl, token, request)
         }
 
-        player.release()
+        if (releasePlayer) {
+            player.release()
+        }
     }
 
     private fun appendAuth(url: String, token: String): String {

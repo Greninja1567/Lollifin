@@ -25,8 +25,11 @@ import io.ktor.http.ContentType
 import io.ktor.http.contentType
 import io.ktor.http.isSuccess
 import io.ktor.serialization.kotlinx.json.json
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.serialization.json.Json
 import java.util.UUID
+import java.util.concurrent.TimeUnit
 
 class JellyfinApiClient {
 
@@ -36,6 +39,14 @@ class JellyfinApiClient {
     private val deviceName = "${Build.MANUFACTURER} ${Build.MODEL}".replace("\"", "")
 
     val client = HttpClient(OkHttp) {
+        engine {
+            config {
+                connectTimeout(10, TimeUnit.SECONDS)
+                readTimeout(15, TimeUnit.SECONDS)
+                writeTimeout(15, TimeUnit.SECONDS)
+                retryOnConnectionFailure(true)
+            }
+        }
         install(ContentNegotiation) {
             json(Json {
                 ignoreUnknownKeys = true
@@ -490,10 +501,12 @@ class JellyfinApiClient {
                     }
                     if (fallback.status.isSuccess()) {
                         fallback.body<JellyfinItemsResponse>().items
-                    } else emptyList()
+                    } else {
+                        throw Exception("HTTP ${fallback.status.value}")
+                    }
                 }
             } else {
-                emptyList()
+                throw Exception("HTTP ${response.status.value}")
             }
         }
     }
@@ -510,7 +523,7 @@ class JellyfinApiClient {
             if (response.status.isSuccess()) {
                 response.body<JellyfinItemsResponse>().items
             } else {
-                emptyList()
+                throw Exception("HTTP ${response.status.value}")
             }
         }
     }
@@ -527,7 +540,7 @@ class JellyfinApiClient {
             if (response.status.isSuccess()) {
                 response.body<JellyfinItemsResponse>().items
             } else {
-                emptyList()
+                throw Exception("HTTP ${response.status.value}")
             }
         }
     }
@@ -544,7 +557,7 @@ class JellyfinApiClient {
             if (response.status.isSuccess()) {
                 response.body<List<JellyfinItem>>()
             } else {
-                emptyList()
+                throw Exception("HTTP ${response.status.value}")
             }
         }
     }
@@ -558,7 +571,7 @@ class JellyfinApiClient {
             if (response.status.isSuccess()) {
                 response.body<JellyfinItemsResponse>().items
             } else {
-                emptyList()
+                throw Exception("HTTP ${response.status.value}")
             }
         }
     }
@@ -688,11 +701,11 @@ class JellyfinApiClient {
         userId: String
     ): Result<List<JellyfinItem>> {
         return runCatching {
-            // 1. Obtener programas que se están emitiendo en vivo en este momento en la guía (timeline)
-            val airingPrograms = getLiveTvAiringPrograms(serverUrl, token, userId).getOrDefault(emptyList())
-
-            // 2. Obtener los canales de TV
-            val channels = getLiveTvChannels(serverUrl, token, userId).getOrDefault(emptyList())
+            val (airingPrograms, channels) = coroutineScope {
+                val airingDeferred = async { getLiveTvAiringPrograms(serverUrl, token, userId) }
+                val channelsDeferred = async { getLiveTvChannels(serverUrl, token, userId) }
+                airingDeferred.await().getOrDefault(emptyList()) to channelsDeferred.await().getOrDefault(emptyList())
+            }
 
             if (airingPrograms.isEmpty() && channels.none { it.currentProgram != null }) {
                 // Si la guía no tiene programas en vivo en su timeline a esta hora, la sección no debe mostrarse
