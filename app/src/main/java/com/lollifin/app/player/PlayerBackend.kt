@@ -1,0 +1,539 @@
+package com.lollifin.app.player
+
+import android.content.Context
+import android.os.Handler
+import androidx.annotation.OptIn
+import androidx.media3.common.C
+import androidx.media3.common.MediaItem
+import androidx.media3.common.MimeTypes
+import androidx.media3.common.Player
+import androidx.media3.common.TrackSelectionOverride
+import androidx.media3.common.Tracks
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.exoplayer.DefaultRenderersFactory
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+
+data class PlayerTrackInfo(
+    val id: String,
+    val index: Int,
+    val name: String,
+    val language: String?,
+    val isSelected: Boolean
+)
+
+data class PlayerPlaybackError(
+    val errorCode: Int? = null,
+    val message: String,
+    val technicalDetails: String? = null
+)
+
+data class PlayerPlaybackState(
+    val isPlaying: Boolean = false,
+    val currentPositionMs: Long = 0L,
+    val durationMs: Long = 0L,
+    val bufferedPositionMs: Long = 0L,
+    val isBuffering: Boolean = false,
+    val audioTracks: List<PlayerTrackInfo> = emptyList(),
+    val subtitleTracks: List<PlayerTrackInfo> = emptyList(),
+    val error: PlayerPlaybackError? = null,
+    val videoWidth: Int = 0,
+    val videoHeight: Int = 0,
+    val videoFrameRate: Float = 0f,
+    val videoBitrate: Int = 0,
+    val videoMimeType: String? = null,
+    val audioMimeType: String? = null,
+    val audioChannels: Int = 0,
+    val audioSampleRate: Int = 0,
+    val selectedResolutionLabel: String = "Automática (Original)"
+)
+
+interface PlayerBackend {
+    val state: StateFlow<PlayerPlaybackState>
+    fun setAuthToken(token: String?)
+    fun prepare(
+        streamUrl: String,
+        startPositionMs: Long = 0L,
+        preferredAudioIndex: Int? = null,
+        preferredAudioLanguage: String? = null,
+        preferredSubtitleIndex: Int? = null,
+        preferredSubtitleLanguage: String? = null,
+        isSubtitleDisabled: Boolean = false,
+        mimeType: String? = null,
+        authToken: String? = null
+    )
+    fun play()
+    fun pause()
+    fun seekTo(positionMs: Long)
+    fun setAudioTrack(trackIndex: Int)
+    fun setSubtitleTrack(trackIndex: Int?) // null para desactivar
+    fun setResolution(maxHeight: Int?, label: String = "Automática (Original)")
+    fun clearError()
+    fun release()
+}
+
+@OptIn(UnstableApi::class)
+class Media3PlayerBackend(context: Context) : PlayerBackend {
+
+    private val trackSelector = DefaultTrackSelector(context)
+    private val renderersFactory = DefaultRenderersFactory(context)
+        .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_PREFER)
+        .setEnableDecoderFallback(true)
+
+    private val httpHeaders = mutableMapOf<String, String>()
+
+    private val httpDataSourceFactory = androidx.media3.datasource.DefaultHttpDataSource.Factory()
+        .setUserAgent("Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36 Lollifin/1.0")
+        .setConnectTimeoutMs(30_000)
+        .setReadTimeoutMs(30_000)
+        .setAllowCrossProtocolRedirects(true)
+        .setKeepPostFor302Redirects(true)
+
+    override fun setAuthToken(token: String?) {
+        httpHeaders.clear()
+        if (!token.isNullOrEmpty()) {
+            val authVal = "MediaBrowser Client=\"Lollifin\", Device=\"Android\", DeviceId=\"lollifin-android-client\", Version=\"1.0.0\", Token=\"$token\""
+            httpHeaders["Authorization"] = authVal
+            httpHeaders["X-Emby-Authorization"] = authVal
+            httpHeaders["X-Emby-Token"] = token
+            httpHeaders["X-MediaBrowser-Token"] = token
+        }
+        httpDataSourceFactory.setDefaultRequestProperties(httpHeaders)
+    }
+
+    private val mediaSourceFactory = androidx.media3.exoplayer.source.DefaultMediaSourceFactory(context)
+        .setDataSourceFactory(httpDataSourceFactory)
+
+    val exoPlayer: ExoPlayer = ExoPlayer.Builder(context, renderersFactory)
+        .setMediaSourceFactory(mediaSourceFactory)
+        .setTrackSelector(trackSelector)
+        .setWakeMode(C.WAKE_MODE_NETWORK)
+        .setSeekBackIncrementMs(10_000)
+        .setSeekForwardIncrementMs(10_000)
+        .build()
+
+    private val _state = MutableStateFlow(PlayerPlaybackState())
+    override val state: StateFlow<PlayerPlaybackState> = _state.asStateFlow()
+
+    private var targetAudioIndex: Int? = null
+    private var targetAudioLanguage: String? = null
+    private var targetSubtitleIndex: Int? = null
+    private var targetSubtitleLanguage: String? = null
+    private var isSubtitleDisabledExplicitly: Boolean = false
+    private var hasAppliedInitialTracks: Boolean = false
+
+    private val mainHandler = Handler(exoPlayer.applicationLooper)
+    private var isPositionPollingActive = false
+
+    private val positionUpdateRunnable = object : Runnable {
+        override fun run() {
+            if (!isPositionPollingActive) return
+            updatePositionState()
+            if (exoPlayer.isPlaying || exoPlayer.playbackState == Player.STATE_BUFFERING) {
+                mainHandler.postDelayed(this, 250L)
+            } else {
+                isPositionPollingActive = false
+            }
+        }
+    }
+
+    private fun startPositionPolling() {
+        if (!isPositionPollingActive) {
+            isPositionPollingActive = true
+            mainHandler.removeCallbacks(positionUpdateRunnable)
+            mainHandler.post(positionUpdateRunnable)
+        }
+    }
+
+    private fun stopPositionPolling() {
+        isPositionPollingActive = false
+        mainHandler.removeCallbacks(positionUpdateRunnable)
+    }
+
+    init {
+        exoPlayer.addListener(object : Player.Listener {
+            override fun onIsPlayingChanged(isPlaying: Boolean) {
+                updateState()
+                if (isPlaying) {
+                    startPositionPolling()
+                } else {
+                    stopPositionPolling()
+                }
+            }
+
+            override fun onPlaybackStateChanged(playbackState: Int) {
+                updateState()
+                if (exoPlayer.isPlaying || playbackState == Player.STATE_BUFFERING) {
+                    startPositionPolling()
+                } else {
+                    stopPositionPolling()
+                }
+            }
+
+            override fun onPositionDiscontinuity(
+                oldPosition: Player.PositionInfo,
+                newPosition: Player.PositionInfo,
+                reason: Int
+            ) {
+                updateState()
+            }
+
+            override fun onTracksChanged(tracks: Tracks) {
+                if (!hasAppliedInitialTracks) {
+                    hasAppliedInitialTracks = true
+                    applyInitialTrackSelection(tracks)
+                }
+                updateTracks(tracks)
+            }
+
+            override fun onPlayerError(error: androidx.media3.common.PlaybackException) {
+                var httpCode: Int? = null
+                var currentCause: Throwable? = error.cause
+                while (currentCause != null) {
+                    if (currentCause is androidx.media3.datasource.HttpDataSource.InvalidResponseCodeException) {
+                        httpCode = currentCause.responseCode
+                        break
+                    }
+                    currentCause = currentCause.cause
+                }
+
+                val errorMsg = when {
+                    httpCode == 401 ->
+                        "Error 401 (No autorizado): El servidor Jellyfin o la fuente remota denegó el acceso. Verifica en los ajustes de Jellyfin que tu usuario tenga activado 'Permitir acceso remoto'."
+                    httpCode == 403 ->
+                        "Error 403 (Acceso prohibido): Tu usuario no tiene permisos para reproducir este contenido de forma remota o el proveedor IPTV bloqueó la IP externa."
+                    httpCode == 404 ->
+                        "Error 404: El archivo o flujo no está disponible en la dirección solicitada."
+                    error.errorCode == androidx.media3.common.PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED ||
+                    error.errorCode == androidx.media3.common.PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT ->
+                        "No se pudo conectar a la fuente del video (tiempo de espera agotado o error de red)."
+                    error.errorCode == androidx.media3.common.PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS ||
+                    error.errorCode == androidx.media3.common.PlaybackException.ERROR_CODE_IO_FILE_NOT_FOUND ->
+                        "Error de respuesta del servidor (HTTP ${httpCode ?: "desconocido"})."
+                    error.errorCode == androidx.media3.common.PlaybackException.ERROR_CODE_DECODER_INIT_FAILED ||
+                    error.errorCode == androidx.media3.common.PlaybackException.ERROR_CODE_DECODING_FAILED ->
+                        "Error de decodificación: el dispositivo no puede procesar el formato o códec de este video/audio."
+                    error.errorCode == androidx.media3.common.PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED ||
+                    error.errorCode == androidx.media3.common.PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED ->
+                        "El formato del contenedor multimedia no es compatible o está dañado."
+                    else -> error.localizedMessage ?: "Ocurrió un error inesperado durante la reproducción."
+                }
+                stopPositionPolling()
+                val causeMsg = error.cause?.localizedMessage ?: error.message
+                _state.value = _state.value.copy(
+                    isPlaying = false,
+                    isBuffering = false,
+                    error = PlayerPlaybackError(
+                        errorCode = error.errorCode,
+                        message = errorMsg,
+                        technicalDetails = causeMsg
+                    )
+                )
+            }
+        })
+    }
+
+    override fun prepare(
+        streamUrl: String,
+        startPositionMs: Long,
+        preferredAudioIndex: Int?,
+        preferredAudioLanguage: String?,
+        preferredSubtitleIndex: Int?,
+        preferredSubtitleLanguage: String?,
+        isSubtitleDisabled: Boolean,
+        mimeType: String?,
+        authToken: String?
+    ) {
+        if (!authToken.isNullOrEmpty()) {
+            setAuthToken(authToken)
+        }
+        targetAudioIndex = preferredAudioIndex
+        targetAudioLanguage = preferredAudioLanguage
+        targetSubtitleIndex = preferredSubtitleIndex
+        targetSubtitleLanguage = preferredSubtitleLanguage
+        isSubtitleDisabledExplicitly = isSubtitleDisabled
+        hasAppliedInitialTracks = false
+        stopPositionPolling()
+        _state.value = _state.value.copy(
+            isPlaying = false,
+            currentPositionMs = startPositionMs.coerceAtLeast(0L),
+            durationMs = 0L,
+            bufferedPositionMs = 0L,
+            error = null
+        )
+
+        // Configuración inicial de selección de pistas
+        var paramsBuilder = exoPlayer.trackSelectionParameters.buildUpon()
+        if (!preferredAudioLanguage.isNullOrEmpty()) {
+            paramsBuilder = paramsBuilder.setPreferredAudioLanguage(preferredAudioLanguage)
+        }
+        if (isSubtitleDisabled || (preferredSubtitleIndex == null && preferredSubtitleLanguage == null)) {
+            paramsBuilder = paramsBuilder.setTrackTypeDisabled(androidx.media3.common.C.TRACK_TYPE_TEXT, true)
+        } else {
+            paramsBuilder = paramsBuilder.setTrackTypeDisabled(androidx.media3.common.C.TRACK_TYPE_TEXT, false)
+            if (!preferredSubtitleLanguage.isNullOrEmpty()) {
+                paramsBuilder = paramsBuilder.setPreferredTextLanguage(preferredSubtitleLanguage)
+            }
+        }
+        exoPlayer.trackSelectionParameters = paramsBuilder.build()
+
+        val mediaItemBuilder = MediaItem.Builder().setUri(streamUrl)
+        val resolvedMimeType = when {
+            !mimeType.isNullOrEmpty() -> mimeType
+            streamUrl.contains(".m3u8", ignoreCase = true) -> MimeTypes.APPLICATION_M3U8
+            else -> null
+        }
+        if (resolvedMimeType != null) {
+            mediaItemBuilder.setMimeType(resolvedMimeType)
+        }
+        val mediaItem = mediaItemBuilder.build()
+        exoPlayer.setMediaItem(mediaItem, startPositionMs)
+        exoPlayer.prepare()
+        exoPlayer.playWhenReady = true
+    }
+
+    private fun applyInitialTrackSelection(tracks: Tracks) {
+        var paramsBuilder = exoPlayer.trackSelectionParameters.buildUpon()
+
+        // 1. Pista de Audio
+        val targetLang = targetAudioLanguage
+        val targetIdx = targetAudioIndex
+        for (group in tracks.groups) {
+            if (group.type == androidx.media3.common.C.TRACK_TYPE_AUDIO) {
+                var chosenIndex = -1
+                if (!targetLang.isNullOrEmpty()) {
+                    val wantLang = targetLang.lowercase()
+                    for (i in 0 until group.length) {
+                        val fmt = group.getTrackFormat(i)
+                        val fmtLang = fmt.language?.lowercase()
+                        if (fmtLang != null && (fmtLang == wantLang || fmtLang.startsWith(wantLang) || wantLang.startsWith(fmtLang))) {
+                            chosenIndex = i
+                            break
+                        }
+                    }
+                }
+                if (chosenIndex == -1 && targetIdx != null && targetIdx in 0 until group.length) {
+                    chosenIndex = targetIdx
+                }
+                if (chosenIndex != -1) {
+                    val override = TrackSelectionOverride(group.mediaTrackGroup, chosenIndex)
+                    paramsBuilder = paramsBuilder.setOverrideForType(override)
+                }
+                break
+            }
+        }
+
+        // 2. Pista de Subtítulos
+        if (isSubtitleDisabledExplicitly || (targetSubtitleIndex == null && targetSubtitleLanguage == null)) {
+            paramsBuilder = paramsBuilder.setTrackTypeDisabled(androidx.media3.common.C.TRACK_TYPE_TEXT, true)
+        } else {
+            val subLang = targetSubtitleLanguage
+            val subIdx = targetSubtitleIndex
+            paramsBuilder = paramsBuilder.setTrackTypeDisabled(androidx.media3.common.C.TRACK_TYPE_TEXT, false)
+            for (group in tracks.groups) {
+                if (group.type == androidx.media3.common.C.TRACK_TYPE_TEXT) {
+                    var chosenSubIndex = -1
+                    if (!subLang.isNullOrEmpty()) {
+                        val wantLang = subLang.lowercase()
+                        for (i in 0 until group.length) {
+                            val fmt = group.getTrackFormat(i)
+                            val fmtLang = fmt.language?.lowercase()
+                            if (fmtLang != null && (fmtLang == wantLang || fmtLang.startsWith(wantLang) || wantLang.startsWith(fmtLang))) {
+                                chosenSubIndex = i
+                                break
+                            }
+                        }
+                    }
+                    if (chosenSubIndex == -1 && subIdx != null && subIdx in 0 until group.length) {
+                        chosenSubIndex = subIdx
+                    }
+                    if (chosenSubIndex != -1) {
+                        val override = TrackSelectionOverride(group.mediaTrackGroup, chosenSubIndex)
+                        paramsBuilder = paramsBuilder.setOverrideForType(override)
+                    }
+                    break
+                }
+            }
+        }
+
+        exoPlayer.trackSelectionParameters = paramsBuilder.build()
+    }
+
+    override fun play() {
+        exoPlayer.play()
+    }
+
+    override fun pause() {
+        exoPlayer.pause()
+    }
+
+    override fun seekTo(positionMs: Long) {
+        val clamped = positionMs.coerceIn(0L, exoPlayer.duration.coerceAtLeast(0L))
+        exoPlayer.seekTo(clamped)
+        _state.value = _state.value.copy(
+            currentPositionMs = clamped,
+            bufferedPositionMs = exoPlayer.bufferedPosition.coerceAtLeast(0L)
+        )
+    }
+
+    override fun setAudioTrack(trackIndex: Int) {
+        // Selección de pista de audio
+        val tracks = exoPlayer.currentTracks
+        for (group in tracks.groups) {
+            if (group.type == androidx.media3.common.C.TRACK_TYPE_AUDIO) {
+                if (trackIndex in 0 until group.length) {
+                    val override = TrackSelectionOverride(group.mediaTrackGroup, trackIndex)
+                    exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters
+                        .buildUpon()
+                        .setOverrideForType(override)
+                        .build()
+                    break
+                }
+            }
+        }
+    }
+
+    override fun setSubtitleTrack(trackIndex: Int?) {
+        if (trackIndex == null) {
+            // Desactivar subtítulos
+            exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters
+                .buildUpon()
+                .setTrackTypeDisabled(androidx.media3.common.C.TRACK_TYPE_TEXT, true)
+                .build()
+        } else {
+            val tracks = exoPlayer.currentTracks
+            for (group in tracks.groups) {
+                if (group.type == androidx.media3.common.C.TRACK_TYPE_TEXT) {
+                    if (trackIndex in 0 until group.length) {
+                        val override = TrackSelectionOverride(group.mediaTrackGroup, trackIndex)
+                        exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters
+                            .buildUpon()
+                            .setTrackTypeDisabled(androidx.media3.common.C.TRACK_TYPE_TEXT, false)
+                            .setOverrideForType(override)
+                            .build()
+                        break
+                    }
+                }
+            }
+        }
+    }
+
+    override fun setResolution(maxHeight: Int?, label: String) {
+        if (maxHeight == null) {
+            exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters
+                .buildUpon()
+                .clearVideoSizeConstraints()
+                .build()
+        } else {
+            val maxWidth = when (maxHeight) {
+                2160 -> 3840
+                1440 -> 2560
+                1080 -> 1920
+                720 -> 1280
+                480 -> 854
+                360 -> 640
+                else -> maxHeight * 16 / 9
+            }
+            exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters
+                .buildUpon()
+                .setMaxVideoSize(maxWidth, maxHeight)
+                .build()
+        }
+        _state.value = _state.value.copy(selectedResolutionLabel = label)
+    }
+
+    override fun clearError() {
+        _state.value = _state.value.copy(error = null)
+    }
+
+    private fun updatePositionState() {
+        val dur = exoPlayer.duration
+        _state.value = _state.value.copy(
+            isPlaying = exoPlayer.isPlaying,
+            currentPositionMs = exoPlayer.currentPosition.coerceAtLeast(0L),
+            durationMs = if (dur > 0L) dur else _state.value.durationMs,
+            bufferedPositionMs = exoPlayer.bufferedPosition.coerceAtLeast(0L),
+            isBuffering = exoPlayer.playbackState == Player.STATE_BUFFERING
+        )
+    }
+
+    private fun updateState() {
+        val vFormat = exoPlayer.videoFormat
+        val aFormat = exoPlayer.audioFormat
+        val dur = exoPlayer.duration
+
+        _state.value = _state.value.copy(
+            isPlaying = exoPlayer.isPlaying,
+            currentPositionMs = exoPlayer.currentPosition.coerceAtLeast(0L),
+            durationMs = if (dur > 0L) dur else _state.value.durationMs,
+            bufferedPositionMs = exoPlayer.bufferedPosition.coerceAtLeast(0L),
+            isBuffering = exoPlayer.playbackState == Player.STATE_BUFFERING,
+            videoWidth = if (vFormat != null && vFormat.width > 0) vFormat.width else _state.value.videoWidth,
+            videoHeight = if (vFormat != null && vFormat.height > 0) vFormat.height else _state.value.videoHeight,
+            videoFrameRate = if (vFormat != null && vFormat.frameRate > 0) vFormat.frameRate else _state.value.videoFrameRate,
+            videoBitrate = if (vFormat != null && vFormat.bitrate > 0) vFormat.bitrate else _state.value.videoBitrate,
+            videoMimeType = vFormat?.sampleMimeType ?: _state.value.videoMimeType,
+            audioMimeType = aFormat?.sampleMimeType ?: _state.value.audioMimeType,
+            audioChannels = if (aFormat != null && aFormat.channelCount > 0) aFormat.channelCount else _state.value.audioChannels,
+            audioSampleRate = if (aFormat != null && aFormat.sampleRate > 0) aFormat.sampleRate else _state.value.audioSampleRate,
+            error = if (exoPlayer.isPlaying) null else _state.value.error
+        )
+    }
+
+    private fun updateTracks(tracks: Tracks) {
+        val audioList = mutableListOf<PlayerTrackInfo>()
+        val subtitleList = mutableListOf<PlayerTrackInfo>()
+
+        var aIdx = 0
+        var sIdx = 0
+
+        for (group in tracks.groups) {
+            when (group.type) {
+                androidx.media3.common.C.TRACK_TYPE_AUDIO -> {
+                    for (i in 0 until group.length) {
+                        val format = group.getTrackFormat(i)
+                        audioList.add(
+                            PlayerTrackInfo(
+                                id = format.id ?: "audio_$aIdx",
+                                index = i,
+                                name = format.label ?: format.language ?: "Audio ${aIdx + 1}",
+                                language = format.language,
+                                isSelected = group.isTrackSelected(i)
+                            )
+                        )
+                        aIdx++
+                    }
+                }
+                androidx.media3.common.C.TRACK_TYPE_TEXT -> {
+                    for (i in 0 until group.length) {
+                        val format = group.getTrackFormat(i)
+                        subtitleList.add(
+                            PlayerTrackInfo(
+                                id = format.id ?: "sub_$sIdx",
+                                index = i,
+                                name = format.label ?: format.language ?: "Subtítulo ${sIdx + 1}",
+                                language = format.language,
+                                isSelected = group.isTrackSelected(i)
+                            )
+                        )
+                        sIdx++
+                    }
+                }
+            }
+        }
+
+        _state.value = _state.value.copy(
+            audioTracks = audioList,
+            subtitleTracks = subtitleList
+        )
+    }
+
+    override fun release() {
+        stopPositionPolling()
+        exoPlayer.release()
+    }
+}
+
