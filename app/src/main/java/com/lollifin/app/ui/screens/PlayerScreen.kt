@@ -11,8 +11,10 @@ import android.view.WindowManager
 import android.widget.FrameLayout
 import androidx.annotation.OptIn
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -85,6 +87,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -164,6 +167,8 @@ fun PlayerScreen(
     theme: LollifinThemeOption = LollifinThemeOption.NETFLIX,
     playlist: List<JellyfinItem>? = null,
     initialPlaylistIndex: Int = 0,
+    autoPlayNextEpisode: Boolean = true,
+    nextEpisodeCountdownSeconds: Int = 15,
     apiClient: JellyfinApiClient,
     onClose: () -> Unit
 ) {
@@ -177,12 +182,17 @@ fun PlayerScreen(
 
     // Playlist y navegación entre episodios
     var currentItem by remember(item.id) { mutableStateOf(item) }
+    var currentStartPosMs by remember(item.id) { mutableLongStateOf(startPositionMs) }
     var currentPlaylist by remember(playlist) { mutableStateOf(playlist ?: emptyList()) }
     var currentPlaylistIndex by remember(initialPlaylistIndex) { mutableIntStateOf(initialPlaylistIndex) }
+    var isPlaylistLoading by remember(item.id, playlist) {
+        mutableStateOf((playlist == null || playlist.isEmpty()) && item.type == "Episode" && !item.seriesId.isNullOrEmpty())
+    }
 
     // Cargar episodios automáticamente si se reproduce un episodio y la lista está vacía
     LaunchedEffect(currentItem.id) {
         if (currentPlaylist.isEmpty() && currentItem.type == "Episode" && !currentItem.seriesId.isNullOrEmpty()) {
+            isPlaylistLoading = true
             val result = apiClient.getEpisodes(
                 serverUrl = serverUrl,
                 token = token,
@@ -197,19 +207,20 @@ fun PlayerScreen(
                     currentPlaylistIndex = idx
                 }
             }
+            isPlaylistLoading = false
+        } else {
+            isPlaylistLoading = false
         }
     }
 
-    var playbackManager by remember(currentItem.id) {
-        mutableStateOf(
-            PlaybackManager(
-                player = playerBackend,
-                apiClient = apiClient,
-                serverUrl = serverUrl,
-                token = token,
-                item = currentItem,
-                userId = userId
-            )
+    val playbackManager = remember(currentItem.id) {
+        PlaybackManager(
+            player = playerBackend,
+            apiClient = apiClient,
+            serverUrl = serverUrl,
+            token = token,
+            item = currentItem,
+            userId = userId
         )
     }
 
@@ -311,32 +322,17 @@ fun PlayerScreen(
     // Función para reproducir un episodio adyacente
     fun playEpisodeAt(newIndex: Int) {
         if (newIndex in currentPlaylist.indices) {
+            playerBackend.resetForNewPlayback(0L)
             currentPlaylistIndex = newIndex
-            val nextEp = currentPlaylist[newIndex]
-            playbackManager.stopPlayback()
-            currentItem = nextEp
-            playbackManager = PlaybackManager(
-                player = playerBackend,
-                apiClient = apiClient,
-                serverUrl = serverUrl,
-                token = token,
-                item = nextEp,
-                userId = userId
-            )
-            playbackManager.startPlayback(
-                startPositionMs = 0L,
-                audioStreamIndex = audioStreamIndex,
-                subtitleStreamIndex = subtitleStreamIndex,
-                audioLanguage = audioLanguage,
-                subtitleLanguage = subtitleLanguage,
-                isSubtitleDisabled = isSubtitleDisabled
-            )
+            currentStartPosMs = 0L
+            currentItem = currentPlaylist[newIndex]
             isOsdVisible = true
         }
     }
 
-    // Modo Inmersivo de Pantalla Completa
+    // Modo Inmersivo de Pantalla Completa, restauración de rotación del sistema y liberación del reproductor al salir
     DisposableEffect(Unit) {
+        val originalOrientation = activity?.requestedOrientation ?: ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
         val window = activity?.window
         if (window != null) {
             val insetsController = WindowCompat.getInsetsController(window, window.decorView)
@@ -348,11 +344,13 @@ fun PlayerScreen(
             }
         }
         onDispose {
+            activity?.requestedOrientation = originalOrientation
             val win = activity?.window
             if (win != null) {
                 val insetsController = WindowCompat.getInsetsController(win, win.decorView)
                 insetsController.show(WindowInsetsCompat.Type.systemBars())
             }
+            playerBackend.release()
         }
     }
 
@@ -372,10 +370,10 @@ fun PlayerScreen(
         }
     }
 
-    // Iniciar reproducción y liberar al salir
-    DisposableEffect(currentItem.id) {
+    // Iniciar reproducción del episodio actual y reportar parada sin liberar ExoPlayer al cambiar de capítulo
+    DisposableEffect(playbackManager) {
         playbackManager.startPlayback(
-            startPositionMs = startPositionMs,
+            startPositionMs = currentStartPosMs,
             audioStreamIndex = audioStreamIndex,
             subtitleStreamIndex = subtitleStreamIndex,
             audioLanguage = audioLanguage,
@@ -383,7 +381,27 @@ fun PlayerScreen(
             isSubtitleDisabled = isSubtitleDisabled
         )
         onDispose {
-            playbackManager.stopPlayback()
+            playbackManager.stopPlayback(releasePlayer = false)
+        }
+    }
+
+    val nextEpisode: JellyfinItem? = currentPlaylist.getOrNull(currentPlaylistIndex + 1)
+    var handledEndForItemId by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(state.isEnded, currentItem.id, nextEpisode?.id, isPlaylistLoading, autoPlayNextEpisode) {
+        if (state.isEnded && !isPlaylistLoading && handledEndForItemId != currentItem.id) {
+            if (currentItem.type != "Episode") {
+                handledEndForItemId = currentItem.id
+                onClose()
+            } else if (autoPlayNextEpisode) {
+                if (nextEpisode != null) {
+                    handledEndForItemId = currentItem.id
+                    playEpisodeAt(currentPlaylistIndex + 1)
+                } else {
+                    handledEndForItemId = currentItem.id
+                    onClose()
+                }
+            }
         }
     }
 
@@ -617,10 +635,10 @@ fun PlayerScreen(
 
                 val toggleOrientation = {
                     val current = activity?.requestedOrientation ?: ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
-                    activity?.requestedOrientation = if (
-                        current == ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE ||
-                        current == ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
-                    ) {
+                    val isCurrentlyLandscape = current == ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE ||
+                        current == ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE ||
+                        (current == ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED && adaptiveProfile.isLandscape)
+                    activity?.requestedOrientation = if (isCurrentlyLandscape) {
                         ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
                     } else {
                         ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
@@ -1139,6 +1157,76 @@ fun PlayerScreen(
                         }
                     }
                 }
+            }
+        }
+
+        // ==========================================
+        // 2B. RECUADRO FLOTANTE DE SIGUIENTE EPISODIO (INFERIOR DERECHA SOBRE CONTROLES/STATUS)
+        // ==========================================
+        val nextCardRightPad = when {
+            isCompactPhone -> 14.dp
+            isLandscapePhone -> 22.dp
+            else -> 30.dp
+        }
+        val nextCardRestingBottom = when {
+            isLandscapePhone -> 10.dp
+            isCompactPhone -> 14.dp
+            else -> 20.dp
+        }
+        val osdBottomClearance = when {
+            isLandscapePhone -> 124.dp
+            isCompactPhone -> 144.dp
+            else -> 160.dp
+        }
+        val nextCardBottomPadding by animateDpAsState(
+            targetValue = if (isOsdVisible) osdBottomClearance else nextCardRestingBottom,
+            label = "nextEpisodeCardBottomPadding"
+        )
+
+        val configuredCountdownSec = nextEpisodeCountdownSeconds.coerceIn(5, 60)
+        val remainingToEndMs = (state.durationMs - state.currentPositionMs).coerceAtLeast(0L)
+        val countdownThresholdMs = configuredCountdownSec * 1000L
+        val showNextEpisodeCard = autoPlayNextEpisode &&
+            nextEpisode != null &&
+            state.error == null &&
+            !state.isEnded &&
+            state.durationMs > 5_000L &&
+            state.currentPositionMs >= 1_000L &&
+            remainingToEndMs <= countdownThresholdMs
+        val countdownSecondsLeft = ((remainingToEndMs + 999L) / 1000L)
+            .toInt()
+            .coerceIn(0, configuredCountdownSec)
+        val countdownFraction = if (countdownThresholdMs > 0L) {
+            (remainingToEndMs.toFloat() / countdownThresholdMs.toFloat()).coerceIn(0f, 1f)
+        } else 0f
+
+        AnimatedVisibility(
+            visible = showNextEpisodeCard,
+            enter = fadeIn() + slideInVertically { it / 3 },
+            exit = fadeOut(),
+            modifier = Modifier
+                .align(Alignment.BottomEnd)
+                .navigationBarsPadding()
+                .displayCutoutPadding()
+                .padding(end = nextCardRightPad, bottom = nextCardBottomPadding)
+        ) {
+            val ep = nextEpisode
+            if (ep != null) {
+                NextEpisodeCountdownCard(
+                    episode = ep,
+                    thumbnailUrl = apiClient.getImageUrl(
+                        serverUrl = serverUrl,
+                        itemId = ep.id,
+                        tag = ep.imageTags?.get("Primary"),
+                        imageType = "Primary",
+                        maxWidth = 400
+                    ),
+                    countdownSeconds = countdownSecondsLeft,
+                    countdownFraction = countdownFraction,
+                    brandAccentColor = brandAccentColor,
+                    isCompactPhone = isCompactPhone,
+                    onPlayNow = { playEpisodeAt(currentPlaylistIndex + 1) }
+                )
             }
         }
 
@@ -1827,5 +1915,139 @@ private fun ModernVideoProgressBar(
                 .background(Color.White)
                 .border(2.dp, brandAccentColor, CircleShape)
         )
+    }
+}
+
+@Composable
+private fun NextEpisodeCountdownCard(
+    episode: JellyfinItem,
+    thumbnailUrl: String,
+    countdownSeconds: Int,
+    countdownFraction: Float,
+    brandAccentColor: Color,
+    isCompactPhone: Boolean,
+    onPlayNow: () -> Unit
+) {
+    val cardWidth = if (isCompactPhone) 280.dp else 348.dp
+    val thumbWidth = if (isCompactPhone) 94.dp else 116.dp
+    val thumbHeight = if (isCompactPhone) 54.dp else 66.dp
+
+    val episodeNumberLabel = when {
+        episode.parentIndexNumber != null && episode.indexNumber != null ->
+            "T${episode.parentIndexNumber} • Episodio ${episode.indexNumber}"
+        episode.indexNumber != null ->
+            "Episodio ${episode.indexNumber}"
+        else ->
+            "Siguiente capítulo"
+    }
+
+    val cardInteraction = remember { MutableInteractionSource() }
+
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = Color(0xEB10141E),
+        border = BorderStroke(1.2.dp, brandAccentColor.copy(alpha = 0.78f)),
+        shadowElevation = 14.dp,
+        modifier = Modifier
+            .width(cardWidth)
+            .tvFocusable(
+                interactionSource = cardInteraction,
+                shape = RoundedCornerShape(14.dp),
+                scaleOnFocus = 1.03f,
+                focusedBorderColor = Color.White,
+                onClick = onPlayNow
+            )
+    ) {
+        Box(modifier = Modifier.fillMaxWidth()) {
+            // Marca de agua numérica con la cuenta regresiva hacia atrás
+            Text(
+                text = countdownSeconds.toString(),
+                fontSize = if (isCompactPhone) 54.sp else 66.sp,
+                fontWeight = FontWeight.Black,
+                color = Color.White.copy(alpha = 0.14f),
+                maxLines = 1,
+                modifier = Modifier
+                    .align(Alignment.CenterEnd)
+                    .padding(end = 12.dp)
+            )
+
+            Column(modifier = Modifier.fillMaxWidth()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 10.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    // Miniatura del siguiente capítulo
+                    Box(
+                        modifier = Modifier
+                            .size(width = thumbWidth, height = thumbHeight)
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(Color.White.copy(alpha = 0.08f))
+                            .border(1.dp, Color.White.copy(alpha = 0.16f), RoundedCornerShape(8.dp))
+                    ) {
+                        AsyncImage(
+                            model = thumbnailUrl,
+                            contentDescription = episode.name,
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.width(10.dp))
+
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "SIGUIENTE • ${countdownSeconds}s",
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                fontWeight = FontWeight.ExtraBold,
+                                letterSpacing = 0.8.sp,
+                                fontSize = 10.sp
+                            ),
+                            color = brandAccentColor,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Spacer(modifier = Modifier.height(2.dp))
+                        Text(
+                            text = episodeNumberLabel,
+                            style = MaterialTheme.typography.labelMedium.copy(
+                                fontWeight = FontWeight.SemiBold,
+                                fontSize = if (isCompactPhone) 11.sp else 12.sp
+                            ),
+                            color = Color.White.copy(alpha = 0.82f),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            text = episode.name,
+                            style = MaterialTheme.typography.bodyMedium.copy(
+                                fontWeight = FontWeight.Bold,
+                                fontSize = if (isCompactPhone) 13.sp else 14.sp,
+                                lineHeight = if (isCompactPhone) 16.sp else 18.sp
+                            ),
+                            color = Color.White,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+
+                // Barra fina inferior indicando el avance de la cuenta regresiva
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(3.dp)
+                        .background(Color.White.copy(alpha = 0.12f))
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth(countdownFraction)
+                            .height(3.dp)
+                            .background(brandAccentColor)
+                    )
+                }
+            }
+        }
     }
 }

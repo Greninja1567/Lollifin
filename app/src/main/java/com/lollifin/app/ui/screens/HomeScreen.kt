@@ -130,9 +130,48 @@ import com.lollifin.app.ui.common.tvFocusable
 import com.lollifin.app.ui.common.tvFocusBorder
 import com.lollifin.app.ui.common.rememberWindowAdaptiveProfile
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+
+private data class HomeSessionCacheEntry(
+    val popularMovies: List<JellyfinItem> = emptyList(),
+    val libraries: List<JellyfinItem> = emptyList(),
+    val liveTvChannels: List<JellyfinItem> = emptyList(),
+    val resumeItems: List<JellyfinItem> = emptyList(),
+    val nextUpItems: List<JellyfinItem> = emptyList(),
+    val librarySections: List<Pair<JellyfinItem, List<JellyfinItem>>> = emptyList(),
+    val userProfile: UserDto? = null,
+    val serverInfo: PublicSystemInfo? = null
+) {
+    val hasContent: Boolean
+        get() = popularMovies.isNotEmpty() ||
+            libraries.isNotEmpty() ||
+            liveTvChannels.isNotEmpty() ||
+            resumeItems.isNotEmpty() ||
+            nextUpItems.isNotEmpty() ||
+            librarySections.isNotEmpty()
+}
+
+private val homeSessionCache = mutableMapOf<String, HomeSessionCacheEntry>()
+
+private suspend fun <T> fetchWithRetry(
+    maxAttempts: Int = 2,
+    retryDelayMs: Long = 350L,
+    block: suspend () -> Result<T>
+): Result<T> {
+    var lastResult = block()
+    var attempt = 1
+    while (lastResult.isFailure && attempt < maxAttempts) {
+        delay(retryDelayMs)
+        lastResult = block()
+        attempt++
+    }
+    return lastResult
+}
 
 @Composable
 fun HomeScreen(
@@ -153,85 +192,152 @@ fun HomeScreen(
     onUserMetadataLoaded: ((userName: String?, primaryImageTag: String?, serverName: String?) -> Unit)? = null,
     onLogout: () -> Unit
 ) {
-    var popularMovies by remember { mutableStateOf<List<JellyfinItem>>(emptyList()) }
-    var libraries by remember { mutableStateOf<List<JellyfinItem>>(emptyList()) }
-    var liveTvChannels by remember { mutableStateOf<List<JellyfinItem>>(emptyList()) }
-    var resumeItems by remember { mutableStateOf<List<JellyfinItem>>(emptyList()) }
-    var nextUpItems by remember { mutableStateOf<List<JellyfinItem>>(emptyList()) }
-    var librarySections by remember { mutableStateOf<List<Pair<JellyfinItem, List<JellyfinItem>>>>(emptyList()) }
-    var isLoading by remember { mutableStateOf(true) }
+    val cacheKey = remember(serverUrl, userId, token) {
+        "${serverUrl.trimEnd('/')}|$userId|$token"
+    }
+    val initialCached = remember(cacheKey) { homeSessionCache[cacheKey] }
 
-    var userProfile by remember { mutableStateOf<UserDto?>(null) }
-    var serverInfo by remember { mutableStateOf<PublicSystemInfo?>(null) }
+    var popularMovies by remember(cacheKey) { mutableStateOf(initialCached?.popularMovies ?: emptyList()) }
+    var libraries by remember(cacheKey) { mutableStateOf(initialCached?.libraries ?: emptyList()) }
+    var liveTvChannels by remember(cacheKey) { mutableStateOf(initialCached?.liveTvChannels ?: emptyList()) }
+    var resumeItems by remember(cacheKey) { mutableStateOf(initialCached?.resumeItems ?: emptyList()) }
+    var nextUpItems by remember(cacheKey) { mutableStateOf(initialCached?.nextUpItems ?: emptyList()) }
+    var librarySections by remember(cacheKey) { mutableStateOf(initialCached?.librarySections ?: emptyList()) }
+    var isLoading by remember(cacheKey) { mutableStateOf(initialCached?.hasContent != true) }
+    var loadError by remember(cacheKey) { mutableStateOf<String?>(null) }
+    var refreshTrigger by remember { mutableIntStateOf(0) }
+
+    var userProfile by remember(cacheKey) { mutableStateOf(initialCached?.userProfile) }
+    var serverInfo by remember(cacheKey) { mutableStateOf(initialCached?.serverInfo) }
     var showUserMenu by remember { mutableStateOf(false) }
 
     val scope = rememberCoroutineScope()
     val extendedColors = LocalLollifinColors.current
     val adaptiveProfile = rememberWindowAdaptiveProfile()
 
-    LaunchedEffect(serverUrl, token, userId) {
-        isLoading = true
-        scope.launch {
-            val userResult = apiClient.getUser(serverUrl, token, userId)
-            val loadedUser = userResult.getOrNull()
-            userProfile = loadedUser
-            if (loadedUser != null) {
-                onUserMetadataLoaded?.invoke(loadedUser.name, loadedUser.primaryImageTag, serverInfo?.serverName)
-            }
+    LaunchedEffect(cacheKey, refreshTrigger) {
+        val hadWarmContent = initialCached?.hasContent == true ||
+            popularMovies.isNotEmpty() || libraries.isNotEmpty() || librarySections.isNotEmpty()
+        if (!hadWarmContent) {
+            isLoading = true
         }
-        scope.launch {
-            val sysResult = apiClient.getPublicSystemInfo(serverUrl)
-            val loadedSys = sysResult.getOrNull()
-            serverInfo = loadedSys
-            if (loadedSys?.serverName != null) {
-                onUserMetadataLoaded?.invoke(userProfile?.name, userProfile?.primaryImageTag, loadedSys.serverName)
-            }
-        }
+        loadError = null
 
-        // 1. Carrusel de películas más vistas / populares
-        val popularJob = scope.launch {
-            val popRes = apiClient.getPopularMovies(serverUrl, token, userId, limit = 8)
-            popularMovies = popRes.getOrDefault(emptyList())
-        }
+        coroutineScope {
+            val userDef = async { fetchWithRetry { apiClient.getUser(serverUrl, token, userId) } }
+            val sysDef = async { fetchWithRetry { apiClient.getPublicSystemInfo(serverUrl) } }
+            val popularDef = async { fetchWithRetry { apiClient.getPopularMovies(serverUrl, token, userId, limit = 8) } }
+            val viewsDef = async { fetchWithRetry { apiClient.getUserViews(serverUrl, token, userId) } }
+            val liveDef = async { fetchWithRetry { apiClient.getLiveTvChannelsWithAiringPrograms(serverUrl, token, userId) } }
+            val resumeDef = async { fetchWithRetry { apiClient.getResumeItems(serverUrl, token, userId) } }
+            val nextUpDef = async { fetchWithRetry { apiClient.getNextUp(serverUrl, token, userId) } }
 
-        // 2. Bibliotecas del servidor
-        val viewsResult = apiClient.getUserViews(serverUrl, token, userId)
-        val libs = viewsResult.getOrDefault(emptyList())
-        libraries = libs
-
-        // 3. Canales en vivo (solo si hay programas en emisión en la guía timeline)
-        val liveJob = scope.launch {
-            val liveRes = apiClient.getLiveTvChannelsWithAiringPrograms(serverUrl, token, userId)
-            liveTvChannels = liveRes.getOrDefault(emptyList())
-        }
-
-        // 4. Seguir viendo y Siguiente en series
-        val resumeJob = scope.launch {
-            val resumeResult = apiClient.getResumeItems(serverUrl, token, userId)
-            resumeItems = resumeResult.getOrDefault(emptyList())
-        }
-        val nextUpJob = scope.launch {
-            val nextUpResult = apiClient.getNextUp(serverUrl, token, userId)
-            nextUpItems = nextUpResult.getOrDefault(emptyList())
-        }
-
-        // 5. Secciones dinámicas según las multimedia agregadas por cada biblioteca
-        val sectionsJob = scope.launch {
-            val sections = mutableListOf<Pair<JellyfinItem, List<JellyfinItem>>>()
-            for (lib in libs) {
-                if (lib.collectionType == "livetv") continue
-                val latestResult = apiClient.getLatestItems(serverUrl, token, userId, parentId = lib.id, limit = 16)
-                val items = latestResult.getOrDefault(emptyList())
-                if (items.isNotEmpty()) {
-                    sections.add(lib to items)
+            launch {
+                userDef.await().onSuccess { loadedUser ->
+                    userProfile = loadedUser
+                    onUserMetadataLoaded?.invoke(loadedUser.name, loadedUser.primaryImageTag, serverInfo?.serverName)
                 }
             }
-            librarySections = sections
-        }
 
-        popularJob.join()
-        resumeJob.join()
-        isLoading = false
+            launch {
+                sysDef.await().onSuccess { loadedSys ->
+                    serverInfo = loadedSys
+                    if (loadedSys.serverName != null) {
+                        onUserMetadataLoaded?.invoke(userProfile?.name, userProfile?.primaryImageTag, loadedSys.serverName)
+                    }
+                }
+            }
+
+            val viewsJob = launch {
+                val viewsRes = viewsDef.await()
+                val libs = viewsRes.getOrNull()
+                if (libs != null) {
+                    libraries = libs
+                    val existingByLibId = librarySections.associate { it.first.id to it.second }
+                    val fetchedSections = libs
+                        .filter { it.collectionType != "livetv" }
+                        .map { lib ->
+                            async {
+                                val res = fetchWithRetry {
+                                    apiClient.getLatestItems(serverUrl, token, userId, parentId = lib.id, limit = 16)
+                                }
+                                val items = res.getOrNull() ?: existingByLibId[lib.id] ?: emptyList()
+                                if (items.isNotEmpty()) lib to items else null
+                            }
+                        }
+                        .awaitAll()
+                        .filterNotNull()
+
+                    if (fetchedSections.isNotEmpty() || librarySections.isEmpty()) {
+                        librarySections = fetchedSections
+                    }
+                }
+            }
+
+            val popJob = launch {
+                popularDef.await().onSuccess { list ->
+                    if (list.isNotEmpty() || popularMovies.isEmpty()) {
+                        popularMovies = list
+                    }
+                }
+            }
+
+            val liveJob = launch {
+                liveDef.await().onSuccess { list ->
+                    liveTvChannels = list
+                }
+            }
+
+            val resumeJob = launch {
+                resumeDef.await().onSuccess { list ->
+                    resumeItems = list
+                }
+            }
+
+            val nextUpJob = launch {
+                nextUpDef.await().onSuccess { list ->
+                    nextUpItems = list
+                }
+            }
+
+            listOf(viewsJob, popJob, liveJob, resumeJob, nextUpJob).forEach { it.join() }
+
+            // Guardar estado exitoso en caché para regreso instantáneo tras reproducción
+            val updatedCache = HomeSessionCacheEntry(
+                popularMovies = popularMovies,
+                libraries = libraries,
+                liveTvChannels = liveTvChannels,
+                resumeItems = resumeItems,
+                nextUpItems = nextUpItems,
+                librarySections = librarySections,
+                userProfile = userProfile,
+                serverInfo = serverInfo
+            )
+            if (updatedCache.hasContent) {
+                homeSessionCache[cacheKey] = updatedCache
+                loadError = null
+            } else {
+                loadError = "No se pudo cargar el contenido del servidor. Verifica tu conexión."
+            }
+
+            isLoading = false
+
+            // Si había caché previa (ej. regresando del reproductor), sincronizar Seguir Viendo / Siguiente
+            // tras dar margen a que Jellyfin procese el reporte de fin de reproducción.
+            if (hadWarmContent) {
+                launch {
+                    delay(900L)
+                    val freshResume = async { apiClient.getResumeItems(serverUrl, token, userId) }
+                    val freshNextUp = async { apiClient.getNextUp(serverUrl, token, userId) }
+                    freshResume.await().onSuccess { resumeItems = it }
+                    freshNextUp.await().onSuccess { nextUpItems = it }
+                    homeSessionCache[cacheKey] = (homeSessionCache[cacheKey] ?: HomeSessionCacheEntry()).copy(
+                        resumeItems = resumeItems,
+                        nextUpItems = nextUpItems
+                    )
+                }
+            }
+        }
     }
 
     val listState = rememberLazyListState()
@@ -260,6 +366,24 @@ fun HomeScreen(
         if (isLoading) {
             Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                 CircularProgressIndicator(color = MaterialTheme.colorScheme.primary)
+            }
+        } else if (loadError != null && popularMovies.isEmpty() && libraries.isEmpty() && librarySections.isEmpty() && resumeItems.isEmpty() && nextUpItems.isEmpty()) {
+            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    modifier = Modifier.padding(24.dp)
+                ) {
+                    Text(
+                        text = loadError!!,
+                        style = MaterialTheme.typography.bodyLarge,
+                        color = MaterialTheme.colorScheme.onBackground,
+                        textAlign = TextAlign.Center
+                    )
+                    Spacer(modifier = Modifier.height(14.dp))
+                    Button(onClick = { refreshTrigger++ }) {
+                        Text("Reintentar")
+                    }
+                }
             }
         } else {
             val carouselItems = when {

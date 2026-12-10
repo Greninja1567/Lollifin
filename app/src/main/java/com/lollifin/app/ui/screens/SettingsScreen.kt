@@ -41,6 +41,8 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -82,6 +84,8 @@ fun SettingsScreen(
     onSelectEngine: (PlayerEngineOption) -> Unit,
     onSelectCarouselStyle: (CarouselStyleOption) -> Unit,
     onSelectLiveTvMode: (LiveTvModeOption) -> Unit,
+    onToggleAutoPlayNextEpisode: (Boolean) -> Unit = {},
+    onSelectNextEpisodeCountdown: (Int) -> Unit = {},
     onLogout: () -> Unit,
     onBack: () -> Unit
 ) {
@@ -384,6 +388,182 @@ fun SettingsScreen(
                             contentDescription = null,
                             tint = MaterialTheme.colorScheme.primary
                         )
+                    }
+                }
+            }
+        }
+
+        Spacer(modifier = Modifier.height(30.dp))
+
+        // Sección: Siguiente episodio automático en series
+        Text(
+            text = "REPRODUCCIÓN AUTOMÁTICA DE SERIES",
+            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
+            color = MaterialTheme.colorScheme.primary
+        )
+        Spacer(modifier = Modifier.height(10.dp))
+
+        Card(
+            colors = CardDefaults.cardColors(
+                containerColor = if (currentSettings.autoPlayNextEpisode) {
+                    MaterialTheme.colorScheme.primary.copy(alpha = 0.12f)
+                } else {
+                    MaterialTheme.colorScheme.surface
+                }
+            ),
+            shape = RoundedCornerShape(12.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .tvFocusable(
+                    shape = RoundedCornerShape(12.dp),
+                    scaleOnFocus = 1.015f,
+                    focusedBorderColor = MaterialTheme.colorScheme.primary,
+                    onClick = { onToggleAutoPlayNextEpisode(!currentSettings.autoPlayNextEpisode) }
+                )
+                .then(
+                    if (currentSettings.autoPlayNextEpisode) {
+                        Modifier.border(1.5.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.6f), RoundedCornerShape(12.dp))
+                    } else {
+                        Modifier
+                    }
+                )
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 14.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Pasar al siguiente capítulo automáticamente",
+                        style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.SemiBold),
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    Spacer(modifier = Modifier.height(3.dp))
+                    Text(
+                        text = "Muestra una vista previa antes de acabar el capítulo con cuenta regresiva y pasa al siguiente; si no hay más, regresa a la lista.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Spacer(modifier = Modifier.width(12.dp))
+                Switch(
+                    checked = currentSettings.autoPlayNextEpisode,
+                    onCheckedChange = null
+                )
+            }
+        }
+
+        if (currentSettings.autoPlayNextEpisode) {
+            Spacer(modifier = Modifier.height(10.dp))
+            Card(
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.padding(16.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            text = "Tiempo de cuenta regresiva",
+                            style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        Text(
+                            text = "${currentSettings.nextEpisodeCountdownSeconds} seg",
+                            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    }
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    val countdownPresets = listOf(5, 10, 15, 20, 30, 45)
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        val minusSource = remember { MutableInteractionSource() }
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f),
+                            modifier = Modifier.tvFocusable(
+                                interactionSource = minusSource,
+                                shape = RoundedCornerShape(8.dp),
+                                scaleOnFocus = 1.05f,
+                                focusedBorderColor = MaterialTheme.colorScheme.primary,
+                                onClick = {
+                                    onSelectNextEpisodeCountdown((currentSettings.nextEpisodeCountdownSeconds - 1).coerceAtLeast(5))
+                                }
+                            )
+                        ) {
+                            Text(
+                                text = "-1s",
+                                style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
+                                color = MaterialTheme.colorScheme.onSurface,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                            )
+                        }
+
+                        countdownPresets.forEach { presetSec ->
+                            val isPresetSelected = currentSettings.nextEpisodeCountdownSeconds == presetSec
+                            val chipSource = remember { MutableInteractionSource() }
+                            Surface(
+                                shape = RoundedCornerShape(8.dp),
+                                color = if (isPresetSelected) {
+                                    MaterialTheme.colorScheme.primary.copy(alpha = 0.22f)
+                                } else {
+                                    MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f)
+                                },
+                                border = if (isPresetSelected) {
+                                    BorderStroke(1.5.dp, MaterialTheme.colorScheme.primary)
+                                } else {
+                                    null
+                                },
+                                modifier = Modifier.tvFocusable(
+                                    interactionSource = chipSource,
+                                    shape = RoundedCornerShape(8.dp),
+                                    scaleOnFocus = 1.05f,
+                                    focusedBorderColor = Color.White,
+                                    onClick = { onSelectNextEpisodeCountdown(presetSec) }
+                                )
+                            ) {
+                                Text(
+                                    text = "${presetSec}s",
+                                    style = MaterialTheme.typography.labelLarge.copy(
+                                        fontWeight = if (isPresetSelected) FontWeight.Bold else FontWeight.Medium
+                                    ),
+                                    color = if (isPresetSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                                )
+                            }
+                        }
+
+                        val plusSource = remember { MutableInteractionSource() }
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f),
+                            modifier = Modifier.tvFocusable(
+                                interactionSource = plusSource,
+                                shape = RoundedCornerShape(8.dp),
+                                scaleOnFocus = 1.05f,
+                                focusedBorderColor = MaterialTheme.colorScheme.primary,
+                                onClick = {
+                                    onSelectNextEpisodeCountdown((currentSettings.nextEpisodeCountdownSeconds + 1).coerceAtMost(60))
+                                }
+                            )
+                        ) {
+                            Text(
+                                text = "+1s",
+                                style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
+                                color = MaterialTheme.colorScheme.onSurface,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                            )
+                        }
                     }
                 }
             }
