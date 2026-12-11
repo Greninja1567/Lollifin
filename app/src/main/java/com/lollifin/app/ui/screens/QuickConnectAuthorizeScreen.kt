@@ -1,6 +1,11 @@
 package com.lollifin.app.ui.screens
 
+import android.Manifest
+import android.content.pm.PackageManager
 import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -28,6 +33,7 @@ import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.QrCode
+import androidx.compose.material.icons.filled.QrCodeScanner
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -62,7 +68,9 @@ import com.lollifin.app.data.api.JellyfinApiClient
 import com.lollifin.app.data.model.UserDto
 import com.lollifin.app.theme.LocalLollifinColors
 import com.lollifin.app.ui.common.AppBackButton
+import com.lollifin.app.ui.common.QrScannerDialog
 import com.lollifin.app.ui.common.rememberWindowAdaptiveProfile
+import com.lollifin.app.util.QuickConnectQrUtils
 import kotlinx.coroutines.launch
 
 @Composable
@@ -89,6 +97,33 @@ fun QuickConnectAuthorizeScreen(
     var userList by remember { mutableStateOf<List<UserDto>>(emptyList()) }
     var selectedUser by remember { mutableStateOf<UserDto?>(currentUser) }
     var userDropdownExpanded by remember { mutableStateOf(false) }
+    var showQrScanner by remember { mutableStateOf(false) }
+
+    val cameraPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            showQrScanner = true
+        } else {
+            Toast.makeText(
+                context,
+                "Se requiere permiso de cámara para escanear el código QR.",
+                Toast.LENGTH_LONG
+            ).show()
+        }
+    }
+
+    fun openQrScanner() {
+        val granted = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.CAMERA
+        ) == PackageManager.PERMISSION_GRANTED
+        if (granted) {
+            showQrScanner = true
+        } else {
+            cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+        }
+    }
 
     val isAdmin = effectiveUser?.policy?.isAdministrator == true
 
@@ -322,11 +357,22 @@ fun QuickConnectAuthorizeScreen(
                 )
             },
             leadingIcon = {
-                Icon(
-                    imageVector = Icons.Default.QrCode,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.primary
-                )
+                IconButton(onClick = { openQrScanner() }) {
+                    Icon(
+                        imageVector = Icons.Default.QrCode,
+                        contentDescription = "Escanear código QR",
+                        tint = MaterialTheme.colorScheme.primary
+                    )
+                }
+            },
+            trailingIcon = {
+                IconButton(onClick = { openQrScanner() }) {
+                    Icon(
+                        imageVector = Icons.Default.QrCodeScanner,
+                        contentDescription = "Abrir cámara para escanear QR",
+                        tint = MaterialTheme.colorScheme.primary
+                    )
+                }
             },
             singleLine = true,
             keyboardOptions = KeyboardOptions(
@@ -346,6 +392,13 @@ fun QuickConnectAuthorizeScreen(
                 unfocusedTextColor = Color.White
             ),
             modifier = Modifier.fillMaxWidth()
+        )
+
+        Spacer(modifier = Modifier.height(6.dp))
+        Text(
+            text = "Toca el ícono QR para escanear el código desde la cámara.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
         )
 
         // Banner de Éxito
@@ -438,6 +491,24 @@ fun QuickConnectAuthorizeScreen(
                 )
             }
         }
+    }
+
+    if (showQrScanner) {
+        QrScannerDialog(
+            onCodeScanned = { rawText ->
+                showQrScanner = false
+                val parsed = QuickConnectQrUtils.extractQuickConnectCode(rawText)
+                if (!parsed.isNullOrBlank()) {
+                    code = parsed
+                    errorMessage = null
+                    successMessage = null
+                    Toast.makeText(context, "Código detectado: $parsed", Toast.LENGTH_SHORT).show()
+                } else {
+                    errorMessage = "No se encontró un código de Conexión rápida válido en el QR."
+                }
+            },
+            onDismiss = { showQrScanner = false }
+        )
     }
 }
 }

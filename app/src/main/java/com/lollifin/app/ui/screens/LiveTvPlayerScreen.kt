@@ -124,6 +124,8 @@ import com.lollifin.app.data.api.JellyfinApiClient
 import com.lollifin.app.data.model.JellyfinItem
 import com.lollifin.app.util.NetworkUtils
 import com.lollifin.app.data.model.PlaybackProgressRequest
+import com.lollifin.app.data.preferences.AudioEnhancementMode
+import com.lollifin.app.data.preferences.AudioOutputProfile
 import com.lollifin.app.player.Media3PlayerBackend
 import com.lollifin.app.theme.LocalLollifinColors
 import com.lollifin.app.ui.common.AppBackButton
@@ -158,6 +160,9 @@ fun LiveTvPlayerScreen(
     userId: String,
     apiClient: JellyfinApiClient,
     initialChannel: JellyfinItem? = null,
+    audioOutputProfile: AudioOutputProfile = AudioOutputProfile.STEREO,
+    audioEnhancementMode: AudioEnhancementMode = AudioEnhancementMode.OFF,
+    enableAudioPassthrough: Boolean = false,
     onClose: () -> Unit
 ) {
     val context = LocalContext.current
@@ -210,6 +215,14 @@ fun LiveTvPlayerScreen(
 
     val playerBackend = remember { Media3PlayerBackend(context) }
     val playerState by playerBackend.state.collectAsState()
+
+    LaunchedEffect(audioOutputProfile, audioEnhancementMode, enableAudioPassthrough) {
+        playerBackend.configureAudioProfile(
+            outputProfile = audioOutputProfile,
+            enhancementMode = audioEnhancementMode,
+            enablePassthrough = enableAudioPassthrough
+        )
+    }
 
     var channels by remember { mutableStateOf<List<JellyfinItem>>(emptyList()) }
     var currentChannelIndex by remember { mutableIntStateOf(0) }

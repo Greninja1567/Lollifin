@@ -64,6 +64,7 @@ import com.lollifin.app.ui.screens.SeasonEpisodesScreen
 import com.lollifin.app.ui.screens.SelectServerScreen
 import com.lollifin.app.ui.screens.SettingsScreen
 import com.lollifin.app.ui.screens.WhoIsWatchingScreen
+import com.lollifin.app.util.TvBannerManager
 import kotlinx.coroutines.launch
 
 sealed class Screen {
@@ -201,6 +202,11 @@ class MainActivity : ComponentActivity() {
                         currentScreen = Screen.SelectServer()
                     }
                 }
+            }
+
+            // Sincronizar banner horizontal de Android TV / Fire TV con el tema seleccionado
+            LaunchedEffect(userSettings.theme) {
+                TvBannerManager.applyThemeBanner(this@MainActivity, userSettings.theme)
             }
 
             // Registrar navegación entre pantallas activas como uso reciente
@@ -659,6 +665,9 @@ class MainActivity : ComponentActivity() {
                             userId = userSettings.userId,
                             apiClient = apiClient,
                             initialChannel = screen.initialChannel,
+                            audioOutputProfile = userSettings.audioOutputProfile,
+                            audioEnhancementMode = userSettings.audioEnhancementMode,
+                            enableAudioPassthrough = userSettings.enableAudioPassthrough,
                             onClose = {
                                 currentScreen = prev
                             }
@@ -798,6 +807,9 @@ class MainActivity : ComponentActivity() {
                             initialPlaylistIndex = screen.playlistIndex,
                             autoPlayNextEpisode = userSettings.autoPlayNextEpisode,
                             nextEpisodeCountdownSeconds = userSettings.nextEpisodeCountdownSeconds,
+                            audioOutputProfile = userSettings.audioOutputProfile,
+                            audioEnhancementMode = userSettings.audioEnhancementMode,
+                            enableAudioPassthrough = userSettings.enableAudioPassthrough,
                             apiClient = apiClient,
                             onClose = {
                                 currentScreen = returnScreen
@@ -829,6 +841,15 @@ class MainActivity : ComponentActivity() {
                             },
                             onSelectNextEpisodeCountdown = { seconds ->
                                 scope.launch { preferencesRepo.setNextEpisodeCountdownSeconds(seconds) }
+                            },
+                            onSelectAudioOutputProfile = { profile ->
+                                scope.launch { preferencesRepo.setAudioOutputProfile(profile) }
+                            },
+                            onSelectAudioEnhancementMode = { mode ->
+                                scope.launch { preferencesRepo.setAudioEnhancementMode(mode) }
+                            },
+                            onToggleAudioPassthrough = { enabled ->
+                                scope.launch { preferencesRepo.setEnableAudioPassthrough(enabled) }
                             },
                             onLogout = { performLogout() },
                             onBack = { currentScreen = Screen.Home }

@@ -61,6 +61,8 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.lollifin.app.data.api.JellyfinApiClient
+import com.lollifin.app.data.preferences.AudioEnhancementMode
+import com.lollifin.app.data.preferences.AudioOutputProfile
 import com.lollifin.app.data.preferences.CarouselStyleOption
 import com.lollifin.app.data.preferences.LiveTvModeOption
 import com.lollifin.app.data.preferences.LollifinThemeOption
@@ -86,6 +88,9 @@ fun SettingsScreen(
     onSelectLiveTvMode: (LiveTvModeOption) -> Unit,
     onToggleAutoPlayNextEpisode: (Boolean) -> Unit = {},
     onSelectNextEpisodeCountdown: (Int) -> Unit = {},
+    onSelectAudioOutputProfile: (AudioOutputProfile) -> Unit = {},
+    onSelectAudioEnhancementMode: (AudioEnhancementMode) -> Unit = {},
+    onToggleAudioPassthrough: (Boolean) -> Unit = {},
     onLogout: () -> Unit,
     onBack: () -> Unit
 ) {
@@ -571,6 +576,104 @@ fun SettingsScreen(
 
         Spacer(modifier = Modifier.height(30.dp))
 
+        // Sección: Audio, Teatro en Casa (5.1/5.2/7.1) y Mejora Acústica DSP
+        Text(
+            text = "AUDIO Y TEATRO EN CASA",
+            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
+            color = MaterialTheme.colorScheme.primary
+        )
+        Spacer(modifier = Modifier.height(6.dp))
+        Text(
+            text = "Configuración de altavoces y canales",
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        Spacer(modifier = Modifier.height(8.dp))
+
+        AudioOutputProfile.entries.forEach { profileOption ->
+            val isSelected = currentSettings.audioOutputProfile == profileOption
+            SettingsAudioOptionCard(
+                title = profileOption.displayName,
+                subtitle = profileOption.subtitle,
+                isSelected = isSelected,
+                onClick = { onSelectAudioOutputProfile(profileOption) }
+            )
+        }
+
+        Spacer(modifier = Modifier.height(14.dp))
+        Text(
+            text = "Mejora de sonido en tiempo real (DSP)",
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        Spacer(modifier = Modifier.height(8.dp))
+
+        AudioEnhancementMode.entries.forEach { modeOption ->
+            val isSelected = currentSettings.audioEnhancementMode == modeOption
+            SettingsAudioOptionCard(
+                title = modeOption.displayName,
+                subtitle = modeOption.subtitle,
+                isSelected = isSelected,
+                onClick = { onSelectAudioEnhancementMode(modeOption) }
+            )
+        }
+
+        Spacer(modifier = Modifier.height(10.dp))
+
+        Card(
+            colors = CardDefaults.cardColors(
+                containerColor = if (currentSettings.enableAudioPassthrough) {
+                    MaterialTheme.colorScheme.primary.copy(alpha = 0.12f)
+                } else {
+                    MaterialTheme.colorScheme.surface
+                }
+            ),
+            shape = RoundedCornerShape(12.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .tvFocusable(
+                    shape = RoundedCornerShape(12.dp),
+                    scaleOnFocus = 1.015f,
+                    focusedBorderColor = MaterialTheme.colorScheme.primary,
+                    onClick = { onToggleAudioPassthrough(!currentSettings.enableAudioPassthrough) }
+                )
+                .then(
+                    if (currentSettings.enableAudioPassthrough) {
+                        Modifier.border(1.5.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.6f), RoundedCornerShape(12.dp))
+                    } else {
+                        Modifier
+                    }
+                )
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 14.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Passthrough HDMI (Dolby / DTS al receptor)",
+                        style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.SemiBold),
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    Spacer(modifier = Modifier.height(3.dp))
+                    Text(
+                        text = "Envía pistas Dolby Digital, E-AC3 o DTS sin modificar directo a tu receptor AV o barra de sonido compatible.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Spacer(modifier = Modifier.width(12.dp))
+                Switch(
+                    checked = currentSettings.enableAudioPassthrough,
+                    onCheckedChange = null
+                )
+            }
+        }
+
+        Spacer(modifier = Modifier.height(30.dp))
+
         // Sección: Actualizaciones desde GitHub (Greninja1567/Lollifin - rama Development)
         Text(
             text = "ACTUALIZACIONES",
@@ -943,5 +1046,71 @@ fun SettingsScreen(
         }
     }
 }
+}
+
+@Composable
+private fun SettingsAudioOptionCard(
+    title: String,
+    subtitle: String,
+    isSelected: Boolean,
+    onClick: () -> Unit
+) {
+    Card(
+        colors = CardDefaults.cardColors(
+            containerColor = if (isSelected) {
+                MaterialTheme.colorScheme.primary.copy(alpha = 0.15f)
+            } else {
+                MaterialTheme.colorScheme.surface
+            }
+        ),
+        shape = RoundedCornerShape(12.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 4.dp)
+            .tvFocusable(
+                shape = RoundedCornerShape(12.dp),
+                scaleOnFocus = 1.015f,
+                focusedBorderColor = MaterialTheme.colorScheme.primary,
+                onClick = onClick
+            )
+            .then(
+                if (isSelected) {
+                    Modifier.border(2.dp, MaterialTheme.colorScheme.primary, RoundedCornerShape(12.dp))
+                } else {
+                    Modifier
+                }
+            )
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = title,
+                    style = MaterialTheme.typography.bodyLarge.copy(
+                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal
+                    ),
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+                Spacer(modifier = Modifier.height(3.dp))
+                Text(
+                    text = subtitle,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            if (isSelected) {
+                Spacer(modifier = Modifier.width(12.dp))
+                Icon(
+                    imageVector = Icons.Default.Check,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary
+                )
+            }
+        }
+    }
 }
 

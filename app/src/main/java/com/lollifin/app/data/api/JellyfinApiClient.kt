@@ -873,10 +873,17 @@ class JellyfinApiClient {
         token: String,
         audioStreamIndex: Int? = null,
         subtitleStreamIndex: Int? = null,
-        maxBitrate: Long? = 8_000_000L // 8 Mbps para estabilidad remota
+        maxBitrate: Long? = 8_000_000L, // 8 Mbps para estabilidad remota
+        maxAudioChannels: Int = 2,
+        enableSurroundCodecs: Boolean = false
     ): String {
         val base = "${serverUrl.trimEnd('/')}/Videos/$itemId/master.m3u8"
-        val query = StringBuilder("api_key=$token&X-Emby-Token=$token&VideoCodec=h264,hevc&AudioCodec=aac,mp3&TranscodingMaxAudioChannels=2&SegmentContainer=ts&MinSegments=1&BreakOnNonKeyFrames=True")
+        val audioCodecs = if (enableSurroundCodecs && maxAudioChannels > 2) {
+            "eac3,ac3,dts,aac,mp3"
+        } else {
+            "aac,mp3"
+        }
+        val query = StringBuilder("api_key=$token&X-Emby-Token=$token&VideoCodec=h264,hevc&AudioCodec=$audioCodecs&TranscodingMaxAudioChannels=$maxAudioChannels&SegmentContainer=ts&MinSegments=1&BreakOnNonKeyFrames=True")
         if (!mediaSourceId.isNullOrEmpty()) query.append("&MediaSourceId=$mediaSourceId")
         if (audioStreamIndex != null) query.append("&AudioStreamIndex=$audioStreamIndex")
         if (subtitleStreamIndex != null) query.append("&SubtitleStreamIndex=$subtitleStreamIndex")

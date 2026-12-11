@@ -1,8 +1,12 @@
 package com.lollifin.app.ui.screens
 
+import android.view.KeyEvent as NativeKeyEvent
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.focusable
@@ -62,7 +66,12 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
@@ -78,11 +87,14 @@ import com.lollifin.app.theme.LocalLollifinColors
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.text.input.ImeAction
 import com.lollifin.app.ui.common.tvFocusBorder
 import com.lollifin.app.ui.common.tvFocusable
 import com.lollifin.app.ui.common.rememberWindowAdaptiveProfile
+import com.lollifin.app.util.QuickConnectQrUtils
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -122,11 +134,15 @@ fun LoginScreen(
     val extendedColors = LocalLollifinColors.current
     val adaptiveProfile = rememberWindowAdaptiveProfile()
     val initialFocusRequester = remember { FocusRequester() }
+    val passwordContainerFocusRequester = remember { FocusRequester() }
+    val changeServerFocusRequester = remember { FocusRequester() }
+    val keyboardController = LocalSoftwareKeyboardController.current
     val isTv = adaptiveProfile.isTv
 
     LaunchedEffect(Unit) {
         if (isTv) {
             kotlinx.coroutines.delay(250)
+            keyboardController?.hide()
             try {
                 initialFocusRequester.requestFocus()
             } catch (_: Exception) {}
@@ -283,20 +299,50 @@ fun LoginScreen(
                     }
                     Spacer(modifier = Modifier.width(10.dp))
                     val changeServerBtnSource = remember { MutableInteractionSource() }
-                    OutlinedButton(
-                        onClick = onChangeServer,
-                        interactionSource = changeServerBtnSource,
+                    val isChangeServerFocused by changeServerBtnSource.collectIsFocusedAsState()
+                    Surface(
                         shape = RoundedCornerShape(8.dp),
-                        contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                        color = if (isChangeServerFocused) {
+                            MaterialTheme.colorScheme.primary.copy(alpha = 0.22f)
+                        } else {
+                            Color.Transparent
+                        },
+                        border = if (!isChangeServerFocused) {
+                            BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.55f))
+                        } else {
+                            null
+                        },
                         modifier = Modifier
-                            .height(34.dp)
-                            .tvFocusBorder(
+                            .focusRequester(changeServerFocusRequester)
+                            .onPreviewKeyEvent { keyEvent ->
+                                if (isTv && keyEvent.type == KeyEventType.KeyDown &&
+                                    keyEvent.nativeKeyEvent.keyCode == NativeKeyEvent.KEYCODE_DPAD_DOWN
+                                ) {
+                                    try {
+                                        initialFocusRequester.requestFocus()
+                                        true
+                                    } catch (_: Exception) {
+                                        false
+                                    }
+                                } else {
+                                    false
+                                }
+                            }
+                            .tvFocusable(
                                 interactionSource = changeServerBtnSource,
                                 shape = RoundedCornerShape(8.dp),
-                                scaleOnFocus = 1.05f
+                                scaleOnFocus = 1.05f,
+                                borderWidth = 2.dp,
+                                focusedBorderColor = MaterialTheme.colorScheme.primary,
+                                onClick = onChangeServer
                             )
                     ) {
-                        Text(text = "Cambiar", style = MaterialTheme.typography.labelSmall)
+                        Text(
+                            text = "Cambiar",
+                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                            color = if (isChangeServerFocused) Color.White else MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp)
+                        )
                     }
                 }
             }
@@ -332,46 +378,70 @@ fun LoginScreen(
                 }
             }
 
-            // Campo de Usuario
-            OutlinedTextField(
+            val fieldShape = RoundedCornerShape(extendedColors.cardCornerRadius)
+            val fieldColors = OutlinedTextFieldDefaults.colors(
+                focusedBorderColor = MaterialTheme.colorScheme.primary,
+                unfocusedBorderColor = Color.White.copy(alpha = 0.35f),
+                disabledBorderColor = Color.White.copy(alpha = 0.35f),
+                focusedTextColor = Color.White,
+                unfocusedTextColor = Color.White,
+                disabledTextColor = Color.White,
+                focusedLabelColor = MaterialTheme.colorScheme.primary,
+                unfocusedLabelColor = Color.White.copy(alpha = 0.75f),
+                disabledLabelColor = Color.White.copy(alpha = 0.75f),
+                focusedLeadingIconColor = MaterialTheme.colorScheme.primary,
+                unfocusedLeadingIconColor = MaterialTheme.colorScheme.primary,
+                disabledLeadingIconColor = MaterialTheme.colorScheme.primary,
+                focusedTrailingIconColor = Color.White.copy(alpha = 0.8f),
+                unfocusedTrailingIconColor = Color.White.copy(alpha = 0.8f),
+                disabledTrailingIconColor = Color.White.copy(alpha = 0.8f),
+                focusedContainerColor = extendedColors.cardBackground.copy(alpha = 0.6f),
+                unfocusedContainerColor = extendedColors.cardBackground.copy(alpha = 0.4f),
+                disabledContainerColor = extendedColors.cardBackground.copy(alpha = 0.4f)
+            )
+
+            // Campo de Usuario (en TV solo muestra el teclado virtual al hacer clic con el mando)
+            TvClickToEditLoginField(
                 value = username,
                 onValueChange = {
                     username = it
                     errorMessage = null
                 },
-                label = { Text("Usuario") },
-                leadingIcon = {
-                    Icon(imageVector = Icons.Default.Person, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
-                },
-                singleLine = true,
+                label = "Usuario",
+                leadingIcon = Icons.Default.Person,
+                isTv = isTv,
+                containerFocusRequester = initialFocusRequester,
+                upFocusRequester = changeServerFocusRequester,
+                cardBackgroundColor = extendedColors.cardBackground,
+                shape = fieldShape,
+                colors = fieldColors,
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
-                shape = RoundedCornerShape(extendedColors.cardCornerRadius),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .focusRequester(initialFocusRequester),
-                colors = OutlinedTextFieldDefaults.colors(
-                    focusedBorderColor = MaterialTheme.colorScheme.primary,
-                    unfocusedBorderColor = Color.White.copy(alpha = 0.35f),
-                    focusedTextColor = Color.White,
-                    unfocusedTextColor = Color.White,
-                    focusedContainerColor = extendedColors.cardBackground.copy(alpha = 0.6f),
-                    unfocusedContainerColor = extendedColors.cardBackground.copy(alpha = 0.4f)
-                )
+                onImeAction = {
+                    try {
+                        passwordContainerFocusRequester.requestFocus()
+                    } catch (_: Exception) {}
+                }
             )
 
             Spacer(modifier = Modifier.height(if (isTv) 10.dp else 16.dp))
 
             // Campo de Contraseña con ojito para mostrar/ocultar
-            OutlinedTextField(
+            TvClickToEditLoginField(
                 value = password,
                 onValueChange = {
                     password = it
                     errorMessage = null
                 },
-                label = { Text("Contraseña") },
-                leadingIcon = {
-                    Icon(imageVector = Icons.Default.Lock, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
-                },
+                label = "Contraseña",
+                leadingIcon = Icons.Default.Lock,
+                isTv = isTv,
+                containerFocusRequester = passwordContainerFocusRequester,
+                upFocusRequester = initialFocusRequester,
+                cardBackgroundColor = extendedColors.cardBackground,
+                shape = fieldShape,
+                colors = fieldColors,
+                visualTransformation = if (isPasswordVisible) VisualTransformation.None else PasswordVisualTransformation(),
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
                 trailingIcon = {
                     IconButton(onClick = { isPasswordVisible = !isPasswordVisible }) {
                         Icon(
@@ -381,20 +451,7 @@ fun LoginScreen(
                         )
                     }
                 },
-                singleLine = true,
-                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
-                keyboardActions = KeyboardActions(onDone = { triggerLogin() }),
-                visualTransformation = if (isPasswordVisible) VisualTransformation.None else PasswordVisualTransformation(),
-                shape = RoundedCornerShape(extendedColors.cardCornerRadius),
-                modifier = Modifier.fillMaxWidth(),
-                colors = OutlinedTextFieldDefaults.colors(
-                    focusedBorderColor = MaterialTheme.colorScheme.primary,
-                    unfocusedBorderColor = Color.White.copy(alpha = 0.35f),
-                    focusedTextColor = Color.White,
-                    unfocusedTextColor = Color.White,
-                    focusedContainerColor = extendedColors.cardBackground.copy(alpha = 0.6f),
-                    unfocusedContainerColor = extendedColors.cardBackground.copy(alpha = 0.4f)
-                )
+                onImeAction = { triggerLogin() }
             )
 
             if (errorMessage != null) {
@@ -550,12 +607,20 @@ fun LoginScreen(
         ) {
             AppBackButton(
                 onClick = onBack ?: onChangeServer,
-                contentDescription = if (onBack != null) "Volver" else "Cambiar servidor"
+                contentDescription = if (onBack != null) "Volver" else "Cambiar servidor",
+                downFocusRequester = changeServerFocusRequester
             )
         }
 
-        // Diálogo de Conexión Rápida
+        // Diálogo de Conexión Rápida (Código numérico + Código QR escaneable)
         if (showQuickConnectDialog && quickConnectData != null) {
+            val code = quickConnectData!!.code
+            val qrBitmap = remember(code) {
+                QuickConnectQrUtils.generateQrBitmap(
+                    QuickConnectQrUtils.buildQuickConnectPayload(code),
+                    sizePx = 420
+                )
+            }
             AlertDialog(
                 onDismissRequest = { showQuickConnectDialog = false },
                 title = {
@@ -575,29 +640,96 @@ fun LoginScreen(
                         horizontalAlignment = Alignment.CenterHorizontally
                     ) {
                         Text(
-                            text = "Introduce este código en la sección de Conexión rápida de tu cuenta en la web o app de Jellyfin:",
+                            text = "Escanea el código QR o introduce este código en Conexión rápida desde tu teléfono:",
                             style = MaterialTheme.typography.bodyMedium,
                             textAlign = TextAlign.Center
                         )
 
-                        Spacer(modifier = Modifier.height(18.dp))
+                        Spacer(modifier = Modifier.height(16.dp))
 
-                        // Código de 6 dígitos grande
-                        val code = quickConnectData!!.code
-                        Surface(
-                            shape = RoundedCornerShape(12.dp),
-                            color = MaterialTheme.colorScheme.primaryContainer,
-                            modifier = Modifier.padding(vertical = 8.dp)
-                        ) {
-                            Text(
-                                text = "${code.take(3)} ${code.drop(3)}",
-                                style = MaterialTheme.typography.headlineLarge.copy(
-                                    fontWeight = FontWeight.ExtraBold,
-                                    letterSpacing = 4.sp
-                                ),
-                                color = MaterialTheme.colorScheme.onPrimaryContainer,
-                                modifier = Modifier.padding(horizontal = 24.dp, vertical = 12.dp)
-                            )
+                        if (isTv || adaptiveProfile.isLandscape) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(18.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                if (qrBitmap != null) {
+                                    Surface(
+                                        shape = RoundedCornerShape(14.dp),
+                                        color = Color.White,
+                                        shadowElevation = 6.dp
+                                    ) {
+                                        Image(
+                                            bitmap = qrBitmap,
+                                            contentDescription = "Código QR de Conexión rápida",
+                                            modifier = Modifier
+                                                .size(148.dp)
+                                                .padding(8.dp)
+                                        )
+                                    }
+                                }
+                                Column(
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Text(
+                                        text = "CÓDIGO NUMÉRICO",
+                                        style = MaterialTheme.typography.labelSmall.copy(
+                                            fontWeight = FontWeight.Bold,
+                                            letterSpacing = 1.sp
+                                        ),
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                    Spacer(modifier = Modifier.height(6.dp))
+                                    Surface(
+                                        shape = RoundedCornerShape(12.dp),
+                                        color = MaterialTheme.colorScheme.primaryContainer
+                                    ) {
+                                        Text(
+                                            text = "${code.take(3)} ${code.drop(3)}",
+                                            style = MaterialTheme.typography.headlineMedium.copy(
+                                                fontWeight = FontWeight.ExtraBold,
+                                                letterSpacing = 4.sp
+                                            ),
+                                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                            modifier = Modifier.padding(horizontal = 20.dp, vertical = 10.dp)
+                                        )
+                                    }
+                                }
+                            }
+                        } else {
+                            if (qrBitmap != null) {
+                                Surface(
+                                    shape = RoundedCornerShape(14.dp),
+                                    color = Color.White,
+                                    shadowElevation = 6.dp
+                                ) {
+                                    Image(
+                                        bitmap = qrBitmap,
+                                        contentDescription = "Código QR de Conexión rápida",
+                                        modifier = Modifier
+                                            .size(170.dp)
+                                            .padding(10.dp)
+                                    )
+                                }
+                                Spacer(modifier = Modifier.height(14.dp))
+                            }
+
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = MaterialTheme.colorScheme.primaryContainer,
+                                modifier = Modifier.padding(vertical = 4.dp)
+                            ) {
+                                Text(
+                                    text = "${code.take(3)} ${code.drop(3)}",
+                                    style = MaterialTheme.typography.headlineLarge.copy(
+                                        fontWeight = FontWeight.ExtraBold,
+                                        letterSpacing = 4.sp
+                                    ),
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                    modifier = Modifier.padding(horizontal = 24.dp, vertical = 12.dp)
+                                )
+                            }
                         }
 
                         Spacer(modifier = Modifier.height(14.dp))
@@ -638,4 +770,186 @@ fun LoginScreen(
         }
     }
 }
+}
+
+@Composable
+private fun TvClickToEditLoginField(
+    value: String,
+    onValueChange: (String) -> Unit,
+    label: String,
+    leadingIcon: ImageVector,
+    isTv: Boolean,
+    containerFocusRequester: FocusRequester,
+    upFocusRequester: FocusRequester? = null,
+    cardBackgroundColor: Color = Color(0xFF141824),
+    shape: RoundedCornerShape,
+    colors: androidx.compose.material3.TextFieldColors,
+    keyboardOptions: KeyboardOptions,
+    visualTransformation: VisualTransformation = VisualTransformation.None,
+    trailingIcon: (@Composable () -> Unit)? = null,
+    onImeAction: () -> Unit
+) {
+    if (!isTv) {
+        OutlinedTextField(
+            value = value,
+            onValueChange = onValueChange,
+            label = { Text(label) },
+            leadingIcon = {
+                Icon(imageVector = leadingIcon, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+            },
+            trailingIcon = trailingIcon,
+            singleLine = true,
+            keyboardOptions = keyboardOptions,
+            keyboardActions = KeyboardActions(
+                onNext = { onImeAction() },
+                onDone = { onImeAction() }
+            ),
+            visualTransformation = visualTransformation,
+            shape = shape,
+            modifier = Modifier
+                .fillMaxWidth()
+                .focusRequester(containerFocusRequester),
+            colors = colors
+        )
+        return
+    }
+
+    var isEditing by remember { mutableStateOf(false) }
+    var hasFieldFocusedOnce by remember(isEditing) { mutableStateOf(false) }
+    val fieldFocusRequester = remember { FocusRequester() }
+    val containerInteraction = remember { MutableInteractionSource() }
+    val isContainerFocused by containerInteraction.collectIsFocusedAsState()
+    val keyboardController = LocalSoftwareKeyboardController.current
+
+    val tvFieldColors = if (!isEditing && isContainerFocused) {
+        OutlinedTextFieldDefaults.colors(
+            focusedBorderColor = MaterialTheme.colorScheme.primary,
+            unfocusedBorderColor = MaterialTheme.colorScheme.primary,
+            disabledBorderColor = MaterialTheme.colorScheme.primary,
+            focusedTextColor = Color.White,
+            unfocusedTextColor = Color.White,
+            disabledTextColor = Color.White,
+            focusedLabelColor = MaterialTheme.colorScheme.primary,
+            unfocusedLabelColor = MaterialTheme.colorScheme.primary,
+            disabledLabelColor = MaterialTheme.colorScheme.primary,
+            focusedLeadingIconColor = MaterialTheme.colorScheme.primary,
+            unfocusedLeadingIconColor = MaterialTheme.colorScheme.primary,
+            disabledLeadingIconColor = MaterialTheme.colorScheme.primary,
+            focusedTrailingIconColor = Color.White,
+            unfocusedTrailingIconColor = Color.White,
+            disabledTrailingIconColor = Color.White,
+            focusedContainerColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.16f),
+            unfocusedContainerColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.16f),
+            disabledContainerColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.16f)
+        )
+    } else {
+        colors
+    }
+
+    fun exitEditing(restoreContainerFocus: Boolean = false) {
+        isEditing = false
+        keyboardController?.hide()
+        if (restoreContainerFocus) {
+            try {
+                containerFocusRequester.requestFocus()
+            } catch (_: Exception) {}
+        }
+    }
+
+    LaunchedEffect(isEditing) {
+        if (isEditing) {
+            delay(40)
+            try {
+                fieldFocusRequester.requestFocus()
+                keyboardController?.show()
+            } catch (_: Exception) {}
+        }
+    }
+
+    BackHandler(enabled = isEditing) {
+        exitEditing(restoreContainerFocus = true)
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .focusRequester(containerFocusRequester)
+            .onPreviewKeyEvent { keyEvent ->
+                if (!isEditing && upFocusRequester != null &&
+                    keyEvent.type == KeyEventType.KeyDown &&
+                    keyEvent.nativeKeyEvent.keyCode == NativeKeyEvent.KEYCODE_DPAD_UP
+                ) {
+                    try {
+                        upFocusRequester.requestFocus()
+                        true
+                    } catch (_: Exception) {
+                        false
+                    }
+                } else {
+                    false
+                }
+            }
+            .tvFocusable(
+                interactionSource = containerInteraction,
+                shape = shape,
+                scaleOnFocus = 1.015f,
+                borderWidth = 0.dp,
+                focusedBorderColor = Color.Transparent,
+                enabled = !isEditing,
+                onClick = {
+                    if (!isEditing) {
+                        isEditing = true
+                    }
+                }
+            )
+    ) {
+        OutlinedTextField(
+            value = value,
+            onValueChange = onValueChange,
+            label = { Text(label) },
+            leadingIcon = {
+                Icon(imageVector = leadingIcon, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+            },
+            trailingIcon = trailingIcon,
+            singleLine = true,
+            enabled = isEditing,
+            readOnly = !isEditing,
+            keyboardOptions = keyboardOptions,
+            keyboardActions = KeyboardActions(
+                onNext = {
+                    exitEditing(restoreContainerFocus = false)
+                    onImeAction()
+                },
+                onDone = {
+                    exitEditing(restoreContainerFocus = false)
+                    onImeAction()
+                }
+            ),
+            visualTransformation = visualTransformation,
+            shape = shape,
+            modifier = Modifier
+                .fillMaxWidth()
+                .focusRequester(fieldFocusRequester)
+                .focusProperties { canFocus = isEditing }
+                .onFocusChanged { focusState ->
+                    if (focusState.isFocused) {
+                        hasFieldFocusedOnce = true
+                    } else if (isEditing && hasFieldFocusedOnce) {
+                        isEditing = false
+                        keyboardController?.hide()
+                    }
+                }
+                .onPreviewKeyEvent { keyEvent ->
+                    if (isEditing && keyEvent.type == KeyEventType.KeyDown &&
+                        keyEvent.nativeKeyEvent.keyCode == NativeKeyEvent.KEYCODE_BACK
+                    ) {
+                        exitEditing(restoreContainerFocus = true)
+                        true
+                    } else {
+                        false
+                    }
+                },
+            colors = tvFieldColors
+        )
+    }
 }
