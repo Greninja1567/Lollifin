@@ -50,6 +50,55 @@ enum class EpisodeViewMode {
     LIST
 }
 
+enum class AudioOutputProfile(
+    val displayName: String,
+    val subtitle: String,
+    val maxChannels: Int
+) {
+    STEREO(
+        "Estéreo estándar (2.0)",
+        "Salida estándar de 2 canales para bocinas integradas de teléfono o televisor.",
+        2
+    ),
+    STEREO_HIFI(
+        "Estéreo de alta calidad (Hi-Fi / Audífonos)",
+        "Audio estéreo de rango amplio pensado para audífonos y bocinas estéreo dedicadas.",
+        2
+    ),
+    SURROUND_5_1(
+        "Teatro en Casa 5.1 / 5.2 (Dolby / Surround)",
+        "Solicita hasta 6 canales (E-AC3, AC3, AAC 5.1) para barras de sonido y teatros 5.1/5.2.",
+        6
+    ),
+    SURROUND_7_1(
+        "Teatro en Casa 7.1 (Envolvente completo)",
+        "Solicita hasta 8 canales (Dolby/DTS/PCM 7.1) para receptores AV y teatros 7.1.",
+        8
+    )
+}
+
+enum class AudioEnhancementMode(
+    val displayName: String,
+    val subtitle: String
+) {
+    OFF(
+        "Original (Sin procesamiento)",
+        "Reproduce la pista del servidor tal cual, sin ecualización ni realce adicional."
+    ),
+    CINEMA_HOME_THEATER(
+        "Cine / Teatro en Casa",
+        "Refuerza subgraves (.1/.2), claridad vocal y rango dinámico en películas aunque vengan en estéreo."
+    ),
+    CLEAR_DIALOGUE(
+        "Voces claras y niveladas",
+        "Realza frecuencias de voz y equilibra explosiones para escuchar diálogos bajos con claridad."
+    ),
+    VIRTUAL_SURROUND(
+        "Surround Virtual",
+        "Expande la amplitud lateral del sonido estéreo 2.0 en audífonos o barras."
+    )
+}
+
 @Serializable
 data class SavedUserAccount(
     val serverUrl: String,
@@ -73,6 +122,9 @@ data class UserSettings(
     val episodeViewMode: EpisodeViewMode = EpisodeViewMode.CAROUSEL,
     val autoPlayNextEpisode: Boolean = true,
     val nextEpisodeCountdownSeconds: Int = 15,
+    val audioOutputProfile: AudioOutputProfile = AudioOutputProfile.STEREO,
+    val audioEnhancementMode: AudioEnhancementMode = AudioEnhancementMode.OFF,
+    val enableAudioPassthrough: Boolean = false,
     val savedAccounts: List<SavedUserAccount> = emptyList(),
     val lastActiveTimestampMs: Long = 0L
 )
@@ -131,6 +183,9 @@ class UserPreferencesRepository(private val context: Context) {
         val EPISODE_VIEW_MODE = stringPreferencesKey("episode_view_mode")
         val AUTO_PLAY_NEXT_EPISODE = booleanPreferencesKey("auto_play_next_episode")
         val NEXT_EPISODE_COUNTDOWN_SECONDS = intPreferencesKey("next_episode_countdown_seconds")
+        val AUDIO_OUTPUT_PROFILE = stringPreferencesKey("audio_output_profile")
+        val AUDIO_ENHANCEMENT_MODE = stringPreferencesKey("audio_enhancement_mode")
+        val ENABLE_AUDIO_PASSTHROUGH = booleanPreferencesKey("enable_audio_passthrough")
         val SAVED_ACCOUNTS = stringPreferencesKey("saved_accounts_json")
         val LAST_ACTIVE_TIMESTAMP_MS = longPreferencesKey("last_active_timestamp_ms")
     }
@@ -150,6 +205,8 @@ class UserPreferencesRepository(private val context: Context) {
         val carouselString = preferences[Keys.CAROUSEL_STYLE] ?: CarouselStyleOption.HERO_CINEMATIC.name
         val liveTvString = preferences[Keys.LIVE_TV_MODE] ?: LiveTvModeOption.SMART_TV.name
         val episodeViewString = preferences[Keys.EPISODE_VIEW_MODE] ?: EpisodeViewMode.CAROUSEL.name
+        val audioProfileString = preferences[Keys.AUDIO_OUTPUT_PROFILE] ?: AudioOutputProfile.STEREO.name
+        val audioEnhancementString = preferences[Keys.AUDIO_ENHANCEMENT_MODE] ?: AudioEnhancementMode.OFF.name
         val serverUrl = (preferences[Keys.SERVER_URL] ?: "").trimEnd('/')
         val accessToken = preferences[Keys.ACCESS_TOKEN] ?: ""
         val userId = preferences[Keys.USER_ID] ?: ""
@@ -186,6 +243,9 @@ class UserPreferencesRepository(private val context: Context) {
             episodeViewMode = try { EpisodeViewMode.valueOf(episodeViewString) } catch (e: Exception) { EpisodeViewMode.CAROUSEL },
             autoPlayNextEpisode = preferences[Keys.AUTO_PLAY_NEXT_EPISODE] ?: true,
             nextEpisodeCountdownSeconds = (preferences[Keys.NEXT_EPISODE_COUNTDOWN_SECONDS] ?: 15).coerceIn(5, 60),
+            audioOutputProfile = try { AudioOutputProfile.valueOf(audioProfileString) } catch (_: Exception) { AudioOutputProfile.STEREO },
+            audioEnhancementMode = try { AudioEnhancementMode.valueOf(audioEnhancementString) } catch (_: Exception) { AudioEnhancementMode.OFF },
+            enableAudioPassthrough = preferences[Keys.ENABLE_AUDIO_PASSTHROUGH] ?: false,
             savedAccounts = syncedAccounts,
             lastActiveTimestampMs = preferences[Keys.LAST_ACTIVE_TIMESTAMP_MS] ?: 0L
         )
@@ -315,6 +375,24 @@ class UserPreferencesRepository(private val context: Context) {
     suspend fun setNextEpisodeCountdownSeconds(seconds: Int) {
         context.dataStore.edit { preferences ->
             preferences[Keys.NEXT_EPISODE_COUNTDOWN_SECONDS] = seconds.coerceIn(5, 60)
+        }
+    }
+
+    suspend fun setAudioOutputProfile(profile: AudioOutputProfile) {
+        context.dataStore.edit { preferences ->
+            preferences[Keys.AUDIO_OUTPUT_PROFILE] = profile.name
+        }
+    }
+
+    suspend fun setAudioEnhancementMode(mode: AudioEnhancementMode) {
+        context.dataStore.edit { preferences ->
+            preferences[Keys.AUDIO_ENHANCEMENT_MODE] = mode.name
+        }
+    }
+
+    suspend fun setEnableAudioPassthrough(enabled: Boolean) {
+        context.dataStore.edit { preferences ->
+            preferences[Keys.ENABLE_AUDIO_PASSTHROUGH] = enabled
         }
     }
 

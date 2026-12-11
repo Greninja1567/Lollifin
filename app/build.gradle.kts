@@ -13,8 +13,8 @@ android {
         applicationId = "com.lollifin.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 2
-        versionName = "2.0.0"
+        versionCode = 3
+        versionName = "3.0.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
@@ -84,6 +84,13 @@ dependencies {
     // Persistence & Image Cache
     implementation(libs.androidx.datastore.preferences)
     implementation(libs.coil.compose)
+
+    // QR Generation & CameraX Scanning (Quick Connect)
+    implementation(libs.zxing.core)
+    implementation(libs.androidx.camera.core)
+    implementation(libs.androidx.camera.camera2)
+    implementation(libs.androidx.camera.lifecycle)
+    implementation(libs.androidx.camera.view)
 
     debugImplementation(libs.androidx.compose.ui.tooling)
 }

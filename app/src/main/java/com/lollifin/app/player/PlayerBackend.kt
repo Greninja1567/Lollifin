@@ -3,16 +3,20 @@ package com.lollifin.app.player
 import android.content.Context
 import android.os.Handler
 import androidx.annotation.OptIn
+import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.Player
 import androidx.media3.common.TrackSelectionOverride
+import androidx.media3.common.TrackSelectionParameters
 import androidx.media3.common.Tracks
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
+import com.lollifin.app.data.preferences.AudioEnhancementMode
+import com.lollifin.app.data.preferences.AudioOutputProfile
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -72,6 +76,11 @@ interface PlayerBackend {
     fun setAudioTrack(trackIndex: Int)
     fun setSubtitleTrack(trackIndex: Int?) // null para desactivar
     fun setResolution(maxHeight: Int?, label: String = "Automática (Original)")
+    fun configureAudioProfile(
+        outputProfile: AudioOutputProfile,
+        enhancementMode: AudioEnhancementMode,
+        enablePassthrough: Boolean
+    )
     fun clearError()
     fun resetForNewPlayback(startPositionMs: Long = 0L)
     fun release()
@@ -112,10 +121,23 @@ class Media3PlayerBackend(context: Context) : PlayerBackend {
     val exoPlayer: ExoPlayer = ExoPlayer.Builder(context, renderersFactory)
         .setMediaSourceFactory(mediaSourceFactory)
         .setTrackSelector(trackSelector)
+        .setAudioAttributes(
+            AudioAttributes.Builder()
+                .setUsage(C.USAGE_MEDIA)
+                .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
+                .setSpatializationBehavior(C.SPATIALIZATION_BEHAVIOR_AUTO)
+                .build(),
+            true
+        )
         .setWakeMode(C.WAKE_MODE_NETWORK)
         .setSeekBackIncrementMs(10_000)
         .setSeekForwardIncrementMs(10_000)
         .build()
+
+    private val audioEnhancementController = AudioEnhancementController()
+    private var audioOutputProfile: AudioOutputProfile = AudioOutputProfile.STEREO
+    private var audioEnhancementMode: AudioEnhancementMode = AudioEnhancementMode.OFF
+    private var enableAudioPassthrough: Boolean = false
 
     private val _state = MutableStateFlow(PlayerPlaybackState())
     override val state: StateFlow<PlayerPlaybackState> = _state.asStateFlow()
@@ -183,12 +205,17 @@ class Media3PlayerBackend(context: Context) : PlayerBackend {
                 updateState()
             }
 
+            override fun onAudioSessionIdChanged(audioSessionId: Int) {
+                applyCurrentAudioEnhancements(audioSessionId)
+            }
+
             override fun onTracksChanged(tracks: Tracks) {
                 if (!hasAppliedInitialTracks) {
                     hasAppliedInitialTracks = true
                     applyInitialTrackSelection(tracks)
                 }
                 updateTracks(tracks)
+                applyCurrentAudioEnhancements(exoPlayer.audioSessionId)
             }
 
             override fun onPlayerError(error: androidx.media3.common.PlaybackException) {
@@ -293,25 +320,35 @@ class Media3PlayerBackend(context: Context) : PlayerBackend {
     private fun applyInitialTrackSelection(tracks: Tracks) {
         var paramsBuilder = exoPlayer.trackSelectionParameters.buildUpon()
 
-        // 1. Pista de Audio
+        // 1. Pista de Audio (respetando idioma y canales preferidos según perfil Teatro en Casa / Estéreo)
         val targetLang = targetAudioLanguage
         val targetIdx = targetAudioIndex
+        val preferMultichannel = audioOutputProfile.maxChannels >= 6
         for (group in tracks.groups) {
             if (group.type == androidx.media3.common.C.TRACK_TYPE_AUDIO) {
                 var chosenIndex = -1
                 if (!targetLang.isNullOrEmpty()) {
                     val wantLang = targetLang.lowercase()
-                    for (i in 0 until group.length) {
-                        val fmt = group.getTrackFormat(i)
-                        val fmtLang = fmt.language?.lowercase()
-                        if (fmtLang != null && (fmtLang == wantLang || fmtLang.startsWith(wantLang) || wantLang.startsWith(fmtLang))) {
-                            chosenIndex = i
-                            break
-                        }
+                    val matchingIndices = (0 until group.length).filter { i ->
+                        val fmtLang = group.getTrackFormat(i).language?.lowercase()
+                        fmtLang != null && (fmtLang == wantLang || fmtLang.startsWith(wantLang) || wantLang.startsWith(fmtLang))
                     }
+                    chosenIndex = if (matchingIndices.isNotEmpty()) {
+                        if (preferMultichannel) {
+                            matchingIndices.maxByOrNull { group.getTrackFormat(it).channelCount } ?: matchingIndices.first()
+                        } else {
+                            matchingIndices.firstOrNull { group.getTrackFormat(it).channelCount in 1..2 } ?: matchingIndices.first()
+                        }
+                    } else -1
                 }
                 if (chosenIndex == -1 && targetIdx != null && targetIdx in 0 until group.length) {
                     chosenIndex = targetIdx
+                }
+                if (chosenIndex == -1 && preferMultichannel && group.length > 1) {
+                    val multiIdx = (0 until group.length)
+                        .filter { group.getTrackFormat(it).channelCount >= 6 }
+                        .maxByOrNull { group.getTrackFormat(it).channelCount }
+                    if (multiIdx != null) chosenIndex = multiIdx
                 }
                 if (chosenIndex != -1) {
                     val override = TrackSelectionOverride(group.mediaTrackGroup, chosenIndex)
@@ -320,6 +357,7 @@ class Media3PlayerBackend(context: Context) : PlayerBackend {
                 break
             }
         }
+        applyAudioParamsToBuilder(paramsBuilder)
 
         // 2. Pista de Subtítulos
         if (isSubtitleDisabledExplicitly || (targetSubtitleIndex == null && targetSubtitleLanguage == null)) {
@@ -441,6 +479,48 @@ class Media3PlayerBackend(context: Context) : PlayerBackend {
         _state.value = _state.value.copy(selectedResolutionLabel = label)
     }
 
+    override fun configureAudioProfile(
+        outputProfile: AudioOutputProfile,
+        enhancementMode: AudioEnhancementMode,
+        enablePassthrough: Boolean
+    ) {
+        this.audioOutputProfile = outputProfile
+        this.audioEnhancementMode = enhancementMode
+        this.enableAudioPassthrough = enablePassthrough
+
+        val builder = exoPlayer.trackSelectionParameters.buildUpon()
+        applyAudioParamsToBuilder(builder)
+        exoPlayer.trackSelectionParameters = builder.build()
+        applyCurrentAudioEnhancements(exoPlayer.audioSessionId)
+    }
+
+    private fun applyAudioParamsToBuilder(builder: TrackSelectionParameters.Builder) {
+        val offloadMode = when {
+            enableAudioPassthrough && audioOutputProfile.maxChannels >= 6 ->
+                TrackSelectionParameters.AudioOffloadPreferences.AUDIO_OFFLOAD_MODE_ENABLED
+            audioEnhancementMode != AudioEnhancementMode.OFF ->
+                TrackSelectionParameters.AudioOffloadPreferences.AUDIO_OFFLOAD_MODE_DISABLED
+            else ->
+                TrackSelectionParameters.AudioOffloadPreferences.AUDIO_OFFLOAD_MODE_DISABLED
+        }
+        val offloadPrefs = TrackSelectionParameters.AudioOffloadPreferences.Builder()
+            .setAudioOffloadMode(offloadMode)
+            .build()
+        builder
+            .setMaxAudioChannelCount(audioOutputProfile.maxChannels)
+            .setAudioOffloadPreferences(offloadPrefs)
+    }
+
+    private fun applyCurrentAudioEnhancements(sessionId: Int) {
+        audioEnhancementController.apply(
+            audioSessionId = sessionId,
+            outputProfile = audioOutputProfile,
+            enhancementMode = audioEnhancementMode,
+            enablePassthrough = enableAudioPassthrough,
+            audioMimeType = exoPlayer.audioFormat?.sampleMimeType
+        )
+    }
+
     override fun clearError() {
         _state.value = _state.value.copy(error = null)
     }
@@ -544,6 +624,7 @@ class Media3PlayerBackend(context: Context) : PlayerBackend {
 
     override fun release() {
         stopPositionPolling()
+        audioEnhancementController.release()
         exoPlayer.release()
     }
 }

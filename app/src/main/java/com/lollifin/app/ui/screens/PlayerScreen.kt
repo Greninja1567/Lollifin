@@ -125,6 +125,8 @@ import androidx.media3.ui.PlayerView
 import coil.compose.AsyncImage
 import com.lollifin.app.data.api.JellyfinApiClient
 import com.lollifin.app.data.model.JellyfinItem
+import com.lollifin.app.data.preferences.AudioEnhancementMode
+import com.lollifin.app.data.preferences.AudioOutputProfile
 import com.lollifin.app.data.preferences.LollifinThemeOption
 import com.lollifin.app.player.Media3PlayerBackend
 import com.lollifin.app.player.PlaybackManager
@@ -169,6 +171,9 @@ fun PlayerScreen(
     initialPlaylistIndex: Int = 0,
     autoPlayNextEpisode: Boolean = true,
     nextEpisodeCountdownSeconds: Int = 15,
+    audioOutputProfile: AudioOutputProfile = AudioOutputProfile.STEREO,
+    audioEnhancementMode: AudioEnhancementMode = AudioEnhancementMode.OFF,
+    enableAudioPassthrough: Boolean = false,
     apiClient: JellyfinApiClient,
     onClose: () -> Unit
 ) {
@@ -179,6 +184,14 @@ fun PlayerScreen(
     val extendedColors = LocalLollifinColors.current
 
     val playerBackend = remember { Media3PlayerBackend(context) }
+
+    LaunchedEffect(audioOutputProfile, audioEnhancementMode, enableAudioPassthrough) {
+        playerBackend.configureAudioProfile(
+            outputProfile = audioOutputProfile,
+            enhancementMode = audioEnhancementMode,
+            enablePassthrough = enableAudioPassthrough
+        )
+    }
 
     // Playlist y navegación entre episodios
     var currentItem by remember(item.id) { mutableStateOf(item) }
@@ -213,14 +226,15 @@ fun PlayerScreen(
         }
     }
 
-    val playbackManager = remember(currentItem.id) {
+    val playbackManager = remember(currentItem.id, audioOutputProfile) {
         PlaybackManager(
             player = playerBackend,
             apiClient = apiClient,
             serverUrl = serverUrl,
             token = token,
             item = currentItem,
-            userId = userId
+            userId = userId,
+            audioOutputProfile = audioOutputProfile
         )
     }
 

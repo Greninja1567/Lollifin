@@ -4,6 +4,7 @@ import androidx.media3.common.MimeTypes
 import com.lollifin.app.data.api.JellyfinApiClient
 import com.lollifin.app.data.model.JellyfinItem
 import com.lollifin.app.data.model.PlaybackProgressRequest
+import com.lollifin.app.data.preferences.AudioOutputProfile
 import com.lollifin.app.util.NetworkUtils
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -25,7 +26,8 @@ class PlaybackManager(
     private val serverUrl: String,
     private val token: String,
     private val item: JellyfinItem,
-    private val userId: String? = null
+    private val userId: String? = null,
+    private val audioOutputProfile: AudioOutputProfile = AudioOutputProfile.STEREO
 ) {
     private val playSessionId = UUID.randomUUID().toString()
     private val scope = CoroutineScope(Dispatchers.IO + Job())
@@ -164,7 +166,9 @@ class PlaybackManager(
                             token = token,
                             audioStreamIndex = audioStreamIndex,
                             subtitleStreamIndex = subtitleStreamIndex,
-                            maxBitrate = if (isServerRemote) 6_000_000L else 15_000_000L
+                            maxBitrate = if (isServerRemote) 6_000_000L else 15_000_000L,
+                            maxAudioChannels = audioOutputProfile.maxChannels,
+                            enableSurroundCodecs = audioOutputProfile.maxChannels > 2
                         )
                     }
                 }
