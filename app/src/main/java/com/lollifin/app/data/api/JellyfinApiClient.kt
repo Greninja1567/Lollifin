@@ -41,7 +41,7 @@ class JellyfinApiClient {
 
     private val deviceId = UUID.randomUUID().toString().replace("-", "")
     private val clientName = "Lollifin"
-    private val clientVersion = "3.1.0"
+    private val clientVersion = "3.2.0"
     private val deviceName = "${Build.MANUFACTURER} ${Build.MODEL}".replace("\"", "")
 
     private val itemCache = ConcurrentHashMap<String, JellyfinItem>()
