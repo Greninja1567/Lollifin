@@ -1,12 +1,23 @@
 package com.lollifin.app
 
+import android.Manifest
 import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
+import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.core.content.ContextCompat
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -50,6 +61,9 @@ import com.lollifin.app.data.model.JellyfinItem
 import com.lollifin.app.data.model.UserDto
 import com.lollifin.app.data.preferences.LiveTvModeOption
 import com.lollifin.app.data.preferences.UserPreferencesRepository
+import com.lollifin.app.data.update.PendingUpdateInfo
+import com.lollifin.app.data.update.UpdateNotificationHelper
+import com.lollifin.app.data.update.UpdateScheduler
 import com.lollifin.app.theme.LollifinTheme
 import com.lollifin.app.ui.screens.DashboardScreen
 import com.lollifin.app.ui.screens.HomeScreen
@@ -112,6 +126,15 @@ class MainActivity : ComponentActivity() {
 
     private val apiClient = JellyfinApiClient()
     private val discovery = ServerDiscovery()
+    private var openUpdatesSignal by mutableIntStateOf(0)
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (intent.getBooleanExtra(UpdateNotificationHelper.EXTRA_OPEN_UPDATES, false)) {
+            openUpdatesSignal++
+        }
+    }
 
     private fun isNetworkConnected(context: Context): Boolean {
         val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return false
@@ -125,6 +148,9 @@ class MainActivity : ComponentActivity() {
 
         val app = application as LollifinApp
         val preferencesRepo = app.preferencesRepository
+        if (intent?.getBooleanExtra(UpdateNotificationHelper.EXTRA_OPEN_UPDATES, false) == true) {
+            openUpdatesSignal++
+        }
 
         setContent {
             val loadedUserSettings by preferencesRepo.userSettingsFlow.collectAsState(initial = null)
@@ -207,6 +233,61 @@ class MainActivity : ComponentActivity() {
             // Sincronizar banner horizontal de Android TV / Fire TV con el tema seleccionado
             LaunchedEffect(userSettings.theme) {
                 TvBannerManager.applyThemeBanner(this@MainActivity, userSettings.theme)
+            }
+
+            // Programar o cancelar comprobación diaria de actualizaciones y aviso en app
+            var pendingUpdateAlert by remember { mutableStateOf<PendingUpdateInfo?>(null) }
+            var autoCheckUpdatesOnOpen by remember { mutableStateOf(false) }
+            var hasPromptedNotificationPermission by rememberSaveable { mutableStateOf(false) }
+            val notifPermissionLauncher = rememberLauncherForActivityResult(
+                contract = ActivityResultContracts.RequestPermission()
+            ) { }
+
+            LaunchedEffect(userSettings.autoCheckUpdatesDaily) {
+                UpdateScheduler.syncSchedule(this@MainActivity, userSettings.autoCheckUpdatesDaily)
+                if (userSettings.autoCheckUpdatesDaily &&
+                    !hasPromptedNotificationPermission &&
+                    Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                    !com.lollifin.app.ui.common.isTvDevice(this@MainActivity)
+                ) {
+                    val granted = ContextCompat.checkSelfPermission(
+                        this@MainActivity,
+                        Manifest.permission.POST_NOTIFICATIONS
+                    ) == PackageManager.PERMISSION_GRANTED
+                    if (!granted) {
+                        hasPromptedNotificationPermission = true
+                        notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                    }
+                }
+            }
+
+            LaunchedEffect(userSettings.autoCheckUpdatesDaily, currentScreen is Screen.Home) {
+                val validCached = UpdateScheduler.getValidPendingUpdate(this@MainActivity)
+                if (validCached != null && validCached.latestVersionName != userSettings.lastDismissedUpdateVersion) {
+                    pendingUpdateAlert = validCached
+                }
+                if (userSettings.autoCheckUpdatesDaily && isNetworkConnected(this@MainActivity)) {
+                    val now = System.currentTimeMillis()
+                    if ((now - userSettings.lastUpdateCheckTimestampMs) >= UpdateScheduler.CHECK_INTERVAL_MS) {
+                        val found = UpdateScheduler.checkNowAndNotify(
+                            context = this@MainActivity,
+                            httpClient = apiClient.client,
+                            preferencesRepository = preferencesRepo
+                        ).getOrNull()
+                        if (found != null && found.latestVersionName != userSettings.lastDismissedUpdateVersion) {
+                            pendingUpdateAlert = found
+                        }
+                    }
+                }
+            }
+
+            LaunchedEffect(openUpdatesSignal, userSettings.accessToken) {
+                if (openUpdatesSignal > 0 && userSettings.accessToken.isNotEmpty() && userSettings.serverUrl.isNotEmpty()) {
+                    intent?.removeExtra(UpdateNotificationHelper.EXTRA_OPEN_UPDATES)
+                    pendingUpdateAlert = null
+                    autoCheckUpdatesOnOpen = true
+                    currentScreen = Screen.Settings
+                }
             }
 
             // Registrar navegación entre pantallas activas como uso reciente
@@ -824,6 +905,7 @@ class MainActivity : ComponentActivity() {
 
                     is Screen.Settings -> {
                         BackHandler {
+                            autoCheckUpdatesOnOpen = false
                             currentScreen = Screen.Home
                         }
                         SettingsScreen(
@@ -856,10 +938,70 @@ class MainActivity : ComponentActivity() {
                             onToggleAudioPassthrough = { enabled ->
                                 scope.launch { preferencesRepo.setEnableAudioPassthrough(enabled) }
                             },
+                            onToggleAutoCheckUpdatesDaily = { enabled ->
+                                scope.launch { preferencesRepo.setAutoCheckUpdatesDaily(enabled) }
+                            },
+                            autoCheckUpdatesOnOpen = autoCheckUpdatesOnOpen,
                             onLogout = { performLogout() },
-                            onBack = { currentScreen = Screen.Home }
+                            onBack = {
+                                autoCheckUpdatesOnOpen = false
+                                currentScreen = Screen.Home
+                            }
                         )
                     }
+                }
+
+                // Diálogo dentro de la app al detectar una nueva versión (especialmente útil en Android TV / Fire TV)
+                val alertUpdate = pendingUpdateAlert
+                if (alertUpdate != null &&
+                    currentScreen is Screen.Home &&
+                    alertUpdate.latestVersionName != userSettings.lastDismissedUpdateVersion
+                ) {
+                    AlertDialog(
+                        onDismissRequest = {
+                            pendingUpdateAlert = null
+                            scope.launch { preferencesRepo.setLastDismissedUpdateVersion(alertUpdate.latestVersionName) }
+                        },
+                        title = {
+                            Text(
+                                text = "Nueva actualización disponible (v${alertUpdate.latestVersionName.removePrefix("v").removePrefix("V")})",
+                                fontWeight = FontWeight.Bold
+                            )
+                        },
+                        text = {
+                            Column {
+                                Text(
+                                    text = "${alertUpdate.title} · ${alertUpdate.sourceLabel}",
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                if (alertUpdate.notes.isNotBlank()) {
+                                    Spacer(modifier = Modifier.height(8.dp))
+                                    Text(text = alertUpdate.notes.take(260))
+                                }
+                            }
+                        },
+                        confirmButton = {
+                            Button(
+                                onClick = {
+                                    pendingUpdateAlert = null
+                                    autoCheckUpdatesOnOpen = true
+                                    currentScreen = Screen.Settings
+                                }
+                            ) {
+                                Text("Actualizar ahora")
+                            }
+                        },
+                        dismissButton = {
+                            OutlinedButton(
+                                onClick = {
+                                    pendingUpdateAlert = null
+                                    scope.launch { preferencesRepo.setLastDismissedUpdateVersion(alertUpdate.latestVersionName) }
+                                }
+                            ) {
+                                Text("Más tarde")
+                            }
+                        }
+                    )
                 }
             }
         }
