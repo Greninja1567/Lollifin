@@ -12,12 +12,16 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.lollifin.app.data.model.JellyfinItem
+import com.lollifin.app.util.prefetchImages
 
 @Composable
 fun SwimlaneRow(
@@ -33,6 +37,17 @@ fun SwimlaneRow(
     getImageUrl: (JellyfinItem) -> String
 ) {
     if (items.isEmpty()) return
+
+    val context = LocalContext.current
+    val density = LocalDensity.current
+    val aspectRatio = if (orientation == CardOrientation.POSTER) 2f / 3f else 16f / 9f
+    val reqWidthPx = with(density) { cardWidth.roundToPx().coerceAtLeast(160) }
+    val reqHeightPx = (reqWidthPx / aspectRatio).toInt().coerceAtLeast(120)
+
+    LaunchedEffect(items, reqWidthPx, reqHeightPx) {
+        val urls = items.take(14).map { getImageUrl(it) }
+        prefetchImages(context, urls, reqWidthPx, reqHeightPx)
+    }
 
     Column(modifier = modifier.fillMaxWidth()) {
         Text(
@@ -50,7 +65,11 @@ fun SwimlaneRow(
             horizontalArrangement = Arrangement.spacedBy(16.dp),
             modifier = Modifier.fillMaxWidth()
         ) {
-            items(items, key = { it.id }) { item ->
+            items(
+                items = items,
+                key = { it.id },
+                contentType = { orientation }
+            ) { item ->
                 FocusableItemCard(
                     item = item,
                     imageUrl = getImageUrl(item),

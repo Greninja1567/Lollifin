@@ -562,10 +562,12 @@ class MainActivity : ComponentActivity() {
                                 } else if (isChannel) {
                                     currentScreen = Screen.LiveTv(initialChannel = item, previousScreen = Screen.Home)
                                 } else if (item.type == "Series" || item.type == "Show" || item.type == "Movie" || item.type == "Episode") {
+                                    apiClient.seedPreviewItem(userSettings.serverUrl, userSettings.userId, item)
                                     currentScreen = Screen.Details(item.id, Screen.Home)
                                 } else if (item.type == "CollectionFolder" || item.collectionType != null || item.type == "UserView" || (item.isFolder == true && item.type == "Folder")) {
                                     currentScreen = Screen.Library(item, Screen.Home)
                                 } else {
+                                    apiClient.seedPreviewItem(userSettings.serverUrl, userSettings.userId, item)
                                     currentScreen = Screen.Details(item.id, Screen.Home)
                                 }
                             },
@@ -635,10 +637,12 @@ class MainActivity : ComponentActivity() {
                                 if (isChannel) {
                                     currentScreen = Screen.LiveTv(initialChannel = clickedItem, previousScreen = Screen.Library(screen.library, prev))
                                 } else if (clickedItem.type == "Series" || clickedItem.type == "Show" || clickedItem.type == "Movie" || clickedItem.type == "Episode") {
+                                    apiClient.seedPreviewItem(userSettings.serverUrl, userSettings.userId, clickedItem)
                                     currentScreen = Screen.Details(clickedItem.id, Screen.Library(screen.library, prev))
                                 } else if (clickedItem.type == "CollectionFolder" || clickedItem.collectionType != null || clickedItem.type == "UserView" || (clickedItem.isFolder == true && clickedItem.type == "Folder")) {
                                     currentScreen = Screen.Library(clickedItem, Screen.Library(screen.library, prev))
                                 } else {
+                                    apiClient.seedPreviewItem(userSettings.serverUrl, userSettings.userId, clickedItem)
                                     currentScreen = Screen.Details(clickedItem.id, Screen.Library(screen.library, prev))
                                 }
                             },
@@ -730,6 +734,7 @@ class MainActivity : ComponentActivity() {
                             apiClient = apiClient,
                             onBack = { currentScreen = prev },
                             onItemClick = { clickedItem ->
+                                apiClient.seedPreviewItem(userSettings.serverUrl, userSettings.userId, clickedItem)
                                 currentScreen = Screen.Details(clickedItem.id, Screen.Details(screen.itemId, prev))
                             },
                             onOpenSeason = { series, season ->

@@ -2,6 +2,7 @@ package com.lollifin.app.ui.screens
 
 import android.view.KeyEvent as NativeKeyEvent
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -75,6 +76,8 @@ import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.onKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -84,12 +87,16 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
 import coil.compose.AsyncImage
 import com.lollifin.app.data.api.JellyfinApiClient
+import com.lollifin.app.data.cache.AppDiskCache
 import com.lollifin.app.data.model.JellyfinItem
 import com.lollifin.app.theme.LocalLollifinColors
 import com.lollifin.app.ui.common.AppBackButton
 import com.lollifin.app.ui.common.rememberWindowAdaptiveProfile
 import com.lollifin.app.ui.common.tvFocusBorder
 import com.lollifin.app.ui.common.tvFocusable
+import com.lollifin.app.util.prefetchImages
+import com.lollifin.app.util.rememberFastImageRequest
+import kotlinx.serialization.Serializable
 
 enum class LibrarySortOption(val displayName: String, val sortBy: String, val sortOrder: String) {
     NAME_ASC("Nombre (A-Z)", "SortName", "Ascending"),
@@ -103,6 +110,14 @@ enum class LibraryViewMode {
     GRID,
     LIST
 }
+
+@Serializable
+private data class LibraryCacheEntry(
+    val items: List<JellyfinItem>,
+    val totalRecordCount: Int
+)
+
+private val librarySessionCache = mutableMapOf<String, LibraryCacheEntry>()
 
 @Composable
 fun LibraryScreen(
@@ -119,8 +134,13 @@ fun LibraryScreen(
     val keyboardController = LocalSoftwareKeyboardController.current
     val adaptiveProfile = rememberWindowAdaptiveProfile()
 
-    var itemsList by remember { mutableStateOf<List<JellyfinItem>>(emptyList()) }
-    var isLoading by remember { mutableStateOf(true) }
+    val isLiveTv = library.collectionType == "livetv" || library.type == "LiveTv" || library.name.contains("TV en Vivo", ignoreCase = true)
+    val isSeriesLibrary = library.collectionType == "tvshows" ||
+        library.name.contains("series", ignoreCase = true) ||
+        library.name.contains("anime", ignoreCase = true) ||
+        library.name.contains("dorama", ignoreCase = true) ||
+        library.name.contains("novela", ignoreCase = true)
+
     var searchQuery by remember { mutableStateOf("") }
     var isSearchVisible by remember { mutableStateOf(false) }
     var selectedSort by remember { mutableStateOf(LibrarySortOption.NAME_ASC) }
@@ -128,12 +148,21 @@ fun LibraryScreen(
     var viewMode by remember { mutableStateOf(LibraryViewMode.GRID) }
     val firstItemFocusRequester = remember { FocusRequester() }
 
-    val isLiveTv = library.collectionType == "livetv" || library.type == "LiveTv" || library.name.contains("TV en Vivo", ignoreCase = true)
-    val isSeriesLibrary = library.collectionType == "tvshows" ||
-        library.name.contains("series", ignoreCase = true) ||
-        library.name.contains("anime", ignoreCase = true) ||
-        library.name.contains("dorama", ignoreCase = true) ||
-        library.name.contains("novela", ignoreCase = true)
+    val cacheKey = remember(serverUrl, userId, library.id, selectedSort, isLiveTv) {
+        "${serverUrl.trimEnd('/')}|$userId|${library.id}|${selectedSort.name}|$isLiveTv"
+    }
+    val initialCached = remember(cacheKey) {
+        librarySessionCache[cacheKey] ?: if (isLiveTv) {
+            apiClient.getCachedLiveTvChannels(serverUrl, userId)?.let {
+                LibraryCacheEntry(it, it.size)
+            }
+        } else null
+    }
+
+    var itemsList by remember(cacheKey) { mutableStateOf(initialCached?.items ?: emptyList()) }
+    var totalCountHint by remember(cacheKey) { mutableStateOf(initialCached?.totalRecordCount ?: 0) }
+    var isLoading by remember(cacheKey) { mutableStateOf(initialCached?.items.isNullOrEmpty()) }
+    var isLoadingMore by remember(cacheKey) { mutableStateOf(false) }
 
     fun loadContent() {
         isLoading = true
@@ -144,29 +173,119 @@ fun LibraryScreen(
         }
     }
 
-    LaunchedEffect(library.id, selectedSort) {
-        isLoading = true
+    LaunchedEffect(cacheKey) {
+        if (initialCached == null) {
+            AppDiskCache.read<LibraryCacheEntry>("lib|$cacheKey")?.let { diskEntry ->
+                if (diskEntry.items.isNotEmpty() && itemsList.isEmpty()) {
+                    librarySessionCache[cacheKey] = diskEntry
+                    itemsList = diskEntry.items
+                    totalCountHint = diskEntry.totalRecordCount
+                    isLoading = false
+                }
+            }
+        }
+        val hadWarmCache = itemsList.isNotEmpty()
+        if (!hadWarmCache) {
+            isLoading = true
+        }
         if (isLiveTv) {
             val channelsResult = apiClient.getLiveTvChannels(serverUrl, token, userId)
-            itemsList = channelsResult.getOrDefault(emptyList())
+            val loaded = channelsResult.getOrNull()
+            if (loaded != null) {
+                itemsList = loaded
+                totalCountHint = loaded.size
+                val entry = LibraryCacheEntry(loaded, loaded.size)
+                librarySessionCache[cacheKey] = entry
+                AppDiskCache.write("lib|$cacheKey", entry)
+            }
+            isLoading = false
         } else {
             val includeType = when {
                 isSeriesLibrary -> "Series"
                 library.collectionType == "movies" -> "Movie"
                 else -> null
             }
-            val itemsResult = apiClient.getLibraryItems(
+            val pageSizeFirst = 60
+            val pageSizeNext = 180
+            val firstPage = apiClient.getLibraryItemsPage(
                 serverUrl = serverUrl,
                 token = token,
                 userId = userId,
                 parentId = library.id,
                 sortBy = selectedSort.sortBy,
                 sortOrder = selectedSort.sortOrder,
-                includeItemTypes = includeType
-            )
-            itemsList = itemsResult.getOrDefault(emptyList())
+                includeItemTypes = includeType,
+                startIndex = 0,
+                limit = pageSizeFirst,
+                includeOverview = true
+            ).getOrNull()
+
+            if (firstPage != null) {
+                val total = firstPage.totalRecordCount.coerceAtLeast(firstPage.items.size)
+                totalCountHint = total
+                if (!hadWarmCache || firstPage.items.size >= total) {
+                    itemsList = firstPage.items
+                    val entry = LibraryCacheEntry(firstPage.items, total)
+                    librarySessionCache[cacheKey] = entry
+                    if (firstPage.items.size >= total) {
+                        AppDiskCache.write("lib|$cacheKey", entry)
+                    }
+                }
+                isLoading = false
+
+                // Si la biblioteca tiene más elementos, cargar el resto progresivamente en segundo plano
+                if (firstPage.items.size < total && firstPage.items.isNotEmpty()) {
+                    isLoadingMore = true
+                    val accumulated = firstPage.items.toMutableList()
+                    var nextStart = pageSizeFirst
+                    while (nextStart < total) {
+                        val nextPage = apiClient.getLibraryItemsPage(
+                            serverUrl = serverUrl,
+                            token = token,
+                            userId = userId,
+                            parentId = library.id,
+                            sortBy = selectedSort.sortBy,
+                            sortOrder = selectedSort.sortOrder,
+                            includeItemTypes = includeType,
+                            startIndex = nextStart,
+                            limit = pageSizeNext,
+                            includeOverview = true
+                        ).getOrNull() ?: break
+                        if (nextPage.items.isEmpty()) break
+                        accumulated.addAll(nextPage.items)
+                        nextStart += pageSizeNext
+                        if (!hadWarmCache) {
+                            itemsList = accumulated.toList()
+                        }
+                    }
+                    val finalList = accumulated.distinctBy { it.id }
+                    itemsList = finalList
+                    val entry = LibraryCacheEntry(finalList, total)
+                    librarySessionCache[cacheKey] = entry
+                    AppDiskCache.write("lib|$cacheKey", LibraryCacheEntry(finalList.take(180), total))
+                    isLoadingMore = false
+                }
+            } else {
+                isLoading = false
+            }
         }
-        isLoading = false
+    }
+
+    val context = LocalContext.current
+    LaunchedEffect(itemsList.size, isLiveTv) {
+        if (itemsList.isNotEmpty()) {
+            val urls = itemsList.take(24).map { item ->
+                val tag = item.imageTags?.get("Primary")
+                val tagQuery = if (!tag.isNullOrEmpty()) "&tag=$tag" else ""
+                val w = if (isLiveTv) 180 else 240
+                "${serverUrl.trimEnd('/')}/Items/${item.id}/Images/Primary?maxWidth=$w&quality=74&format=Webp&EnableImageEnhancers=false$tagQuery"
+            }
+            if (isLiveTv) {
+                prefetchImages(context, urls, 180, 180)
+            } else {
+                prefetchImages(context, urls, 240, 360)
+            }
+        }
     }
 
     val filteredItems = remember(itemsList, searchQuery, library.name, library.id) {
@@ -240,7 +359,12 @@ fun LibraryScreen(
                             overflow = TextOverflow.Ellipsis
                         )
                         Text(
-                            text = if (isLoading) "Cargando catálogo..." else "${filteredItems.size} títulos disponibles",
+                            text = when {
+                                isLoading -> "Cargando catálogo..."
+                                isLoadingMore && totalCountHint > filteredItems.size ->
+                                    "${filteredItems.size} de $totalCountHint títulos (cargando...)"
+                                else -> "${filteredItems.size} títulos disponibles"
+                            },
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.primary
                         )
@@ -396,7 +520,11 @@ fun LibraryScreen(
                 verticalArrangement = Arrangement.spacedBy(14.dp),
                 modifier = Modifier.fillMaxSize()
             ) {
-                itemsIndexed(filteredItems, key = { _, channel -> channel.id }) { index, channel ->
+                itemsIndexed(
+                    items = filteredItems,
+                    key = { _, channel -> channel.id },
+                    contentType = { _, _ -> "live_channel" }
+                ) { index, channel ->
                     LiveTvChannelCard(
                         channel = channel,
                         serverUrl = serverUrl,
@@ -414,7 +542,11 @@ fun LibraryScreen(
                 verticalArrangement = Arrangement.spacedBy(18.dp),
                 modifier = Modifier.fillMaxSize()
             ) {
-                itemsIndexed(filteredItems, key = { _, item -> item.id }) { index, item ->
+                itemsIndexed(
+                    items = filteredItems,
+                    key = { _, item -> item.id },
+                    contentType = { _, _ -> "poster_grid" }
+                ) { index, item ->
                     WholphinPosterCard(
                         item = item,
                         serverUrl = serverUrl,
@@ -430,7 +562,11 @@ fun LibraryScreen(
                 verticalArrangement = Arrangement.spacedBy(10.dp),
                 modifier = Modifier.fillMaxSize()
             ) {
-                itemsIndexed(filteredItems, key = { _, item -> item.id }) { index, item ->
+                itemsIndexed(
+                    items = filteredItems,
+                    key = { _, item -> item.id },
+                    contentType = { _, _ -> "poster_list" }
+                ) { index, item ->
                     WholphinMovieListItem(
                         item = item,
                         serverUrl = serverUrl,
@@ -451,7 +587,10 @@ private fun WholphinMovieListItem(
     onClick: () -> Unit
 ) {
     val extendedColors = LocalLollifinColors.current
-    val posterUrl = "${serverUrl.trimEnd('/')}/Items/${item.id}/Images/Primary?maxWidth=240"
+    val tag = item.imageTags?.get("Primary")
+    val tagQuery = if (!tag.isNullOrEmpty()) "&tag=$tag" else ""
+    val posterUrl = "${serverUrl.trimEnd('/')}/Items/${item.id}/Images/Primary?maxWidth=200&quality=74&format=Webp&EnableImageEnhancers=false$tagQuery"
+    val posterRequest = rememberFastImageRequest(posterUrl, 200, 300)
     val isPlayed = item.userData?.played == true
     val isFavorite = item.userData?.isFavorite == true
     val rating = item.communityRating
@@ -482,7 +621,7 @@ private fun WholphinMovieListItem(
                     .background(Color.Black.copy(alpha = 0.4f))
             ) {
                 AsyncImage(
-                    model = posterUrl,
+                    model = posterRequest,
                     contentDescription = item.name,
                     contentScale = ContentScale.Crop,
                     modifier = Modifier.fillMaxSize()
@@ -618,8 +757,15 @@ private fun WholphinPosterCard(
     val extendedColors = LocalLollifinColors.current
     val interactionSource = remember { MutableInteractionSource() }
     val isFocused by interactionSource.collectIsFocusedAsState()
-    val scale by animateFloatAsState(targetValue = if (isFocused) 1.04f else 1.0f, label = "wholphinPosterScale")
-    val posterUrl = "${serverUrl.trimEnd('/')}/Items/${item.id}/Images/Primary?maxWidth=360"
+    val scale by animateFloatAsState(
+        targetValue = if (isFocused) 1.04f else 1.0f,
+        animationSpec = tween(durationMillis = 100),
+        label = "wholphinPosterScale"
+    )
+    val tag = item.imageTags?.get("Primary")
+    val tagQuery = if (!tag.isNullOrEmpty()) "&tag=$tag" else ""
+    val posterUrl = "${serverUrl.trimEnd('/')}/Items/${item.id}/Images/Primary?maxWidth=240&quality=74&format=Webp&EnableImageEnhancers=false$tagQuery"
+    val posterRequest = rememberFastImageRequest(posterUrl, 240, 360)
     val isPlayed = item.userData?.played == true
     val rating = item.communityRating
 
@@ -657,7 +803,7 @@ private fun WholphinPosterCard(
         ) {
             Box(modifier = Modifier.fillMaxSize()) {
                 AsyncImage(
-                    model = posterUrl,
+                    model = posterRequest,
                     contentDescription = item.name,
                     contentScale = ContentScale.Crop,
                     modifier = Modifier.fillMaxSize()
@@ -741,7 +887,9 @@ private fun LiveTvChannelCard(
     onPlay: () -> Unit
 ) {
     val extendedColors = LocalLollifinColors.current
-    val logoUrl = "${serverUrl.trimEnd('/')}/Items/${channel.id}/Images/Primary?maxWidth=250"
+    val tag = channel.imageTags?.get("Primary")
+    val tagQuery = if (!tag.isNullOrEmpty()) "&tag=$tag" else ""
+    val logoUrl = "${serverUrl.trimEnd('/')}/Items/${channel.id}/Images/Primary?maxWidth=180&quality=74&format=Webp&EnableImageEnhancers=false$tagQuery"
 
     Card(
         shape = RoundedCornerShape(12.dp),

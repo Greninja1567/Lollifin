@@ -5,6 +5,7 @@ import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.onKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -92,6 +93,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -104,6 +106,10 @@ import com.lollifin.app.data.model.MediaStream
 import com.lollifin.app.data.model.PersonInfo
 import com.lollifin.app.theme.LocalLollifinColors
 import com.lollifin.app.ui.common.rememberWindowAdaptiveProfile
+import com.lollifin.app.util.prefetchImages
+import com.lollifin.app.util.rememberFastImageRequest
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -128,28 +134,38 @@ fun ItemDetailsScreen(
     ) -> Unit
 ) {
     val coroutineScope = rememberCoroutineScope()
-    var item by remember { mutableStateOf<JellyfinItem?>(null) }
-    var isLoading by remember { mutableStateOf(true) }
+    val initialItem = remember(itemId) { apiClient.getCachedItem(serverUrl, userId, itemId) }
+    val initialSimilar = remember(itemId) { apiClient.getCachedSimilarItems(serverUrl, userId, itemId) ?: emptyList() }
+
+    var item by remember(itemId) { mutableStateOf<JellyfinItem?>(initialItem) }
+    var isLoading by remember(itemId) { mutableStateOf(initialItem == null) }
 
     // Estado interactivo de Favorito y Visto
-    var isFavorite by remember { mutableStateOf(false) }
-    var isPlayed by remember { mutableStateOf(false) }
+    var isFavorite by remember(itemId) { mutableStateOf(initialItem?.userData?.isFavorite == true) }
+    var isPlayed by remember(itemId) { mutableStateOf(initialItem?.userData?.played == true) }
 
     // Pistas de Audio y Subtítulos seleccionadas
-    var audioStreams by remember { mutableStateOf<List<MediaStream>>(emptyList()) }
-    var subtitleStreams by remember { mutableStateOf<List<MediaStream>>(emptyList()) }
-    var videoStreams by remember { mutableStateOf<List<MediaStream>>(emptyList()) }
-    var selectedAudioIndex by remember { mutableStateOf<Int?>(null) }
-    var selectedSubtitleIndex by remember { mutableStateOf<Int?>(null) }
+    var audioStreams by remember(itemId) { mutableStateOf<List<MediaStream>>(emptyList()) }
+    var subtitleStreams by remember(itemId) { mutableStateOf<List<MediaStream>>(emptyList()) }
+    var videoStreams by remember(itemId) { mutableStateOf<List<MediaStream>>(emptyList()) }
+    var selectedAudioIndex by remember(itemId) { mutableStateOf<Int?>(null) }
+    var selectedSubtitleIndex by remember(itemId) { mutableStateOf<Int?>(null) }
 
     // Películas Similares / Recomendadas
-    var similarItems by remember { mutableStateOf<List<JellyfinItem>>(emptyList()) }
-    var isLoadingSimilar by remember { mutableStateOf(false) }
+    var similarItems by remember(itemId) { mutableStateOf(initialSimilar) }
+    var isLoadingSimilar by remember(itemId) { mutableStateOf(false) }
 
     // Estado para Series (Temporadas y Episodios)
-    var seasons by remember { mutableStateOf<List<JellyfinItem>>(emptyList()) }
-    var selectedSeason by remember { mutableStateOf<JellyfinItem?>(null) }
-    var episodes by remember { mutableStateOf<List<JellyfinItem>>(emptyList()) }
+    val initialSeasons = remember(itemId) { apiClient.getCachedSeasons(serverUrl, userId, itemId) ?: emptyList() }
+    var seasons by remember(itemId) { mutableStateOf(initialSeasons) }
+    var selectedSeason by remember(itemId) {
+        mutableStateOf(initialSeasons.firstOrNull { it.indexNumber != 0 } ?: initialSeasons.firstOrNull())
+    }
+    var episodes by remember(itemId) {
+        mutableStateOf(
+            selectedSeason?.let { apiClient.getCachedEpisodes(serverUrl, userId, itemId, it.id) } ?: emptyList()
+        )
+    }
     var isLoadingEpisodes by remember { mutableStateOf(false) }
 
     val extendedColors = LocalLollifinColors.current
@@ -166,45 +182,50 @@ fun ItemDetailsScreen(
         }
     }
 
-    // Cargar información completa del Item
+    // Cargar información completa del Item en paralelo con similares para acelerar carga remota/local
     LaunchedEffect(itemId) {
-        isLoading = true
-        val result = apiClient.getItem(serverUrl, token, userId, itemId)
-        val fetchedItem = result.getOrNull()
-        item = fetchedItem
-
-        if (fetchedItem != null) {
-            isFavorite = fetchedItem.userData?.isFavorite == true
-            isPlayed = fetchedItem.userData?.played == true
-
-            // Analizar streams del primer MediaSource si está disponible
-            val streams = fetchedItem.mediaSources?.firstOrNull()?.mediaStreams ?: emptyList()
+        if (item == null) isLoading = true
+        fun applyStreams(target: JellyfinItem) {
+            isFavorite = target.userData?.isFavorite == true
+            isPlayed = target.userData?.played == true
+            val streams = target.mediaSources?.firstOrNull()?.mediaStreams ?: emptyList()
             audioStreams = streams.filter { it.type == "Audio" }
             subtitleStreams = streams.filter { it.type == "Subtitle" }
             videoStreams = streams.filter { it.type == "Video" }
-
-            // Pista de audio por defecto: primera pista o la que tenga isDefault == true
             selectedAudioIndex = audioStreams.firstOrNull { it.isDefault == true }?.index ?: audioStreams.firstOrNull()?.index
-
-            // Pista de subtítulo por defecto: la marcada como default (o null si ninguna)
             selectedSubtitleIndex = subtitleStreams.firstOrNull { it.isDefault == true }?.index
+        }
+        item?.let { applyStreams(it) }
 
-            val isSeries = fetchedItem.type == "Series" || fetchedItem.type == "Show"
-            if (isSeries) {
-                val seasonsResult = apiClient.getSeasons(serverUrl, token, userId, fetchedItem.id)
-                val seasonList = seasonsResult.getOrDefault(emptyList())
-                seasons = seasonList
-                val firstSeason = seasonList.firstOrNull { it.indexNumber != 0 } ?: seasonList.firstOrNull()
-                selectedSeason = firstSeason
+        coroutineScope {
+            val itemDef = async { apiClient.getItem(serverUrl, token, userId, itemId) }
+            val similarDef = async { apiClient.getSimilarItems(serverUrl, token, userId, itemId, limit = 12) }
+
+            val fetchedItem = itemDef.await().getOrNull()
+            if (fetchedItem != null) {
+                item = fetchedItem
+                applyStreams(fetchedItem)
+                val isSeries = fetchedItem.type == "Series" || fetchedItem.type == "Show"
+                if (isSeries) {
+                    launch {
+                        val seasonsResult = apiClient.getSeasons(serverUrl, token, userId, fetchedItem.id)
+                        val seasonList = seasonsResult.getOrDefault(emptyList())
+                        seasons = seasonList
+                        if (selectedSeason == null || seasonList.none { it.id == selectedSeason?.id }) {
+                            selectedSeason = seasonList.firstOrNull { it.indexNumber != 0 } ?: seasonList.firstOrNull()
+                        }
+                    }
+                }
             }
+            isLoading = false
 
-            // Cargar similares para películas o series
-            isLoadingSimilar = true
-            val similarRes = apiClient.getSimilarItems(serverUrl, token, userId, fetchedItem.id, limit = 12)
-            similarItems = similarRes.getOrDefault(emptyList())
+            if (similarItems.isEmpty()) isLoadingSimilar = true
+            val similarRes = similarDef.await()
+            similarRes.onSuccess { list ->
+                similarItems = list
+            }
             isLoadingSimilar = false
         }
-        isLoading = false
     }
 
     // Cargar episodios de la temporada seleccionada (en caso de Series)
@@ -212,7 +233,13 @@ fun ItemDetailsScreen(
         val currentItem = item
         val season = selectedSeason
         if (currentItem != null && season != null) {
-            isLoadingEpisodes = true
+            val cachedEps = apiClient.getCachedEpisodes(serverUrl, userId, currentItem.id, season.id)
+            if (!cachedEps.isNullOrEmpty()) {
+                episodes = cachedEps
+                isLoadingEpisodes = false
+            } else {
+                isLoadingEpisodes = true
+            }
             val epResult = apiClient.getEpisodes(
                 serverUrl = serverUrl,
                 token = token,
@@ -220,7 +247,7 @@ fun ItemDetailsScreen(
                 seriesId = currentItem.id,
                 seasonId = season.id
             )
-            episodes = epResult.getOrDefault(emptyList())
+            epResult.onSuccess { episodes = it }
             isLoadingEpisodes = false
         }
     }
@@ -281,9 +308,36 @@ fun ItemDetailsScreen(
                 else -> null
             }
 
+            val context = LocalContext.current
+            LaunchedEffect(currentItem.id, currentItem.people, similarItems, episodes) {
+                currentItem.people?.take(8)?.map {
+                    apiClient.getPersonImageUrl(serverUrl, it.name, maxWidth = 160, imageTag = it.primaryImageTag)
+                }?.let { prefetchImages(context, it, 160, 160) }
+
+                if (similarItems.isNotEmpty()) {
+                    prefetchImages(
+                        context,
+                        similarItems.take(8).map { apiClient.getPosterUrl(serverUrl, it.id, it.imageTags?.get("Primary"), maxWidth = 240) },
+                        240,
+                        360
+                    )
+                }
+                if (episodes.isNotEmpty()) {
+                    prefetchImages(
+                        context,
+                        episodes.take(8).map {
+                            val tag = it.imageTags?.get("Primary") ?: it.backdropImageTags?.firstOrNull()
+                            apiClient.getImageUrl(serverUrl, it.id, tag, maxWidth = 340)
+                        },
+                        340,
+                        192
+                    )
+                }
+            }
+
             // Backdrop cinematográfico
             AsyncImage(
-                model = backdropUrl,
+                model = rememberFastImageRequest(backdropUrl, 720, 405),
                 contentDescription = null,
                 contentScale = ContentScale.Crop,
                 modifier = Modifier
@@ -1576,7 +1630,7 @@ private fun PersonCard(
     val photoUrl = apiClient.getPersonImageUrl(
         serverUrl = serverUrl,
         personName = person.name,
-        maxWidth = 200,
+        maxWidth = 160,
         imageTag = person.primaryImageTag
     )
 
@@ -1599,7 +1653,7 @@ private fun PersonCard(
             )
 
             AsyncImage(
-                model = photoUrl,
+                model = rememberFastImageRequest(photoUrl, 160, 160),
                 contentDescription = person.name,
                 contentScale = ContentScale.Crop,
                 modifier = Modifier.fillMaxSize()
@@ -1638,8 +1692,14 @@ private fun SimilarMovieCard(
     val extendedColors = LocalLollifinColors.current
     val interactionSource = remember { MutableInteractionSource() }
     val isFocused by interactionSource.collectIsFocusedAsState()
-    val scale by animateFloatAsState(targetValue = if (isFocused) 1.05f else 1.0f, label = "similarCardScale")
-    val posterUrl = "${serverUrl.trimEnd('/')}/Items/${item.id}/Images/Primary?maxWidth=260"
+    val scale by animateFloatAsState(
+        targetValue = if (isFocused) 1.05f else 1.0f,
+        animationSpec = tween(durationMillis = 100),
+        label = "similarCardScale"
+    )
+    val posterTag = item.imageTags?.get("Primary")
+    val tagQuery = if (!posterTag.isNullOrEmpty()) "&tag=$posterTag" else ""
+    val posterUrl = "${serverUrl.trimEnd('/')}/Items/${item.id}/Images/Primary?maxWidth=240&quality=74&format=Webp&EnableImageEnhancers=false$tagQuery"
     val rating = item.communityRating
 
     Column(
@@ -1745,9 +1805,13 @@ private fun EpisodeRowCard(
     val extendedColors = LocalLollifinColors.current
     val interactionSource = remember { MutableInteractionSource() }
     val isFocused by interactionSource.collectIsFocusedAsState()
-    val scale by animateFloatAsState(targetValue = if (isFocused) 1.05f else 1.0f, label = "episodeRowCardScale")
+    val scale by animateFloatAsState(
+        targetValue = if (isFocused) 1.05f else 1.0f,
+        animationSpec = tween(durationMillis = 100),
+        label = "episodeRowCardScale"
+    )
     val thumbTag = episode.imageTags?.get("Primary") ?: episode.backdropImageTags?.firstOrNull()
-    val thumbUrl = apiClient.getImageUrl(serverUrl, episode.id, thumbTag, maxWidth = 400)
+    val thumbUrl = apiClient.getImageUrl(serverUrl, episode.id, thumbTag, maxWidth = 340)
     val progress = episode.playbackPositionPercent
     val isPlayed = episode.userData?.played == true
 
@@ -1785,7 +1849,7 @@ private fun EpisodeRowCard(
         ) {
             Box(modifier = Modifier.fillMaxSize()) {
                 AsyncImage(
-                    model = thumbUrl,
+                    model = rememberFastImageRequest(thumbUrl, 340, 192),
                     contentDescription = episode.name,
                     contentScale = ContentScale.Crop,
                     modifier = Modifier.fillMaxSize()
@@ -1882,11 +1946,15 @@ private fun SeasonPosterCard(
     val extendedColors = LocalLollifinColors.current
     val interactionSource = remember { MutableInteractionSource() }
     val isFocused by interactionSource.collectIsFocusedAsState()
-    val scale by animateFloatAsState(targetValue = if (isFocused) 1.05f else 1.0f, label = "seasonCardScale")
+    val scale by animateFloatAsState(
+        targetValue = if (isFocused) 1.05f else 1.0f,
+        animationSpec = tween(durationMillis = 100),
+        label = "seasonCardScale"
+    )
     val posterTag = season.imageTags?.get("Primary") ?: series.imageTags?.get("Primary")
     val posterUrl = if (posterTag != null) {
         val targetId = if (season.imageTags?.containsKey("Primary") == true) season.id else series.id
-        apiClient.getImageUrl(serverUrl, targetId, posterTag, maxWidth = 350)
+        apiClient.getImageUrl(serverUrl, targetId, posterTag, maxWidth = 260)
     } else {
         apiClient.getPosterUrl(serverUrl, series.id, series.imageTags?.get("Primary"))
     }

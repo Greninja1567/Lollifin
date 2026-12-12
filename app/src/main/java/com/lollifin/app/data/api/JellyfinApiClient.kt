@@ -9,6 +9,7 @@ import com.lollifin.app.data.model.JellyfinItemsResponse
 import com.lollifin.app.data.model.PlaybackProgressRequest
 import com.lollifin.app.data.model.QuickConnectAuthRequest
 import com.lollifin.app.data.model.QuickConnectResult
+import com.lollifin.app.data.network.AppNetworkClient
 import io.ktor.client.HttpClient
 import io.ktor.client.call.body
 import io.ktor.client.engine.okhttp.OkHttp
@@ -29,23 +30,49 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.serialization.json.Json
 import java.util.UUID
-import java.util.concurrent.TimeUnit
+import java.util.concurrent.ConcurrentHashMap
+
+data class LibraryItemsPage(
+    val items: List<JellyfinItem>,
+    val totalRecordCount: Int
+)
 
 class JellyfinApiClient {
 
     private val deviceId = UUID.randomUUID().toString().replace("-", "")
     private val clientName = "Lollifin"
-    private val clientVersion = "1.0.0"
+    private val clientVersion = "3.1.0"
     private val deviceName = "${Build.MANUFACTURER} ${Build.MODEL}".replace("\"", "")
+
+    private val itemCache = ConcurrentHashMap<String, JellyfinItem>()
+    private val seasonsCache = ConcurrentHashMap<String, List<JellyfinItem>>()
+    private val episodesCache = ConcurrentHashMap<String, List<JellyfinItem>>()
+    private val similarCache = ConcurrentHashMap<String, List<JellyfinItem>>()
+    private val liveChannelsCache = ConcurrentHashMap<String, List<JellyfinItem>>()
+
+    fun getCachedItem(serverUrl: String, userId: String, itemId: String): JellyfinItem? =
+        itemCache["${serverUrl.trimEnd('/')}|$userId|$itemId"]
+
+    fun seedPreviewItem(serverUrl: String, userId: String, item: JellyfinItem) {
+        val key = "${serverUrl.trimEnd('/')}|$userId|${item.id}"
+        itemCache.putIfAbsent(key, item)
+    }
+
+    fun getCachedSeasons(serverUrl: String, userId: String, seriesId: String): List<JellyfinItem>? =
+        seasonsCache["${serverUrl.trimEnd('/')}|$userId|$seriesId"]
+
+    fun getCachedEpisodes(serverUrl: String, userId: String, seriesId: String, seasonId: String?): List<JellyfinItem>? =
+        episodesCache["${serverUrl.trimEnd('/')}|$userId|$seriesId|${seasonId.orEmpty()}"]
+
+    fun getCachedSimilarItems(serverUrl: String, userId: String, itemId: String): List<JellyfinItem>? =
+        similarCache["${serverUrl.trimEnd('/')}|$userId|$itemId"]
+
+    fun getCachedLiveTvChannels(serverUrl: String, userId: String): List<JellyfinItem>? =
+        liveChannelsCache["${serverUrl.trimEnd('/')}|$userId"]
 
     val client = HttpClient(OkHttp) {
         engine {
-            config {
-                connectTimeout(10, TimeUnit.SECONDS)
-                readTimeout(15, TimeUnit.SECONDS)
-                writeTimeout(15, TimeUnit.SECONDS)
-                retryOnConnectionFailure(true)
-            }
+            preconfigured = AppNetworkClient.apiOkHttpClient
         }
         install(ContentNegotiation) {
             json(Json {
@@ -481,7 +508,7 @@ class JellyfinApiClient {
                 parameter("SortBy", "PlayCount,CommunityRating,DateCreated")
                 parameter("SortOrder", "Descending")
                 parameter("Limit", limit)
-                parameter("Fields", "Overview,BackdropImageTags,PrimaryImageAspectRatio,ProductionYear,CommunityRating,RunTimeTicks,Genres,MediaSources,UserData")
+                parameter("Fields", "Overview,BackdropImageTags,PrimaryImageAspectRatio,ProductionYear,CommunityRating,RunTimeTicks,Genres,UserData,ImageTags")
                 parameter("EnableImages", "true")
             }
             if (response.status.isSuccess()) {
@@ -496,7 +523,7 @@ class JellyfinApiClient {
                         parameter("SortBy", "CommunityRating,DateCreated")
                         parameter("SortOrder", "Descending")
                         parameter("Limit", limit)
-                        parameter("Fields", "Overview,BackdropImageTags,PrimaryImageAspectRatio,ProductionYear,CommunityRating,RunTimeTicks,Genres,MediaSources,UserData")
+                        parameter("Fields", "Overview,BackdropImageTags,PrimaryImageAspectRatio,ProductionYear,CommunityRating,RunTimeTicks,Genres,UserData,ImageTags")
                         parameter("EnableImages", "true")
                     }
                     if (fallback.status.isSuccess()) {
@@ -518,7 +545,7 @@ class JellyfinApiClient {
                 applyAuthHeaders(token)
                 parameter("UserId", userId)
                 parameter("Limit", limit)
-                parameter("Fields", "Overview,RunTimeTicks,UserData,ProductionYear")
+                parameter("Fields", "PrimaryImageAspectRatio,RunTimeTicks,UserData,ProductionYear,ImageTags,BackdropImageTags,SeriesName,SeriesId")
             }
             if (response.status.isSuccess()) {
                 response.body<JellyfinItemsResponse>().items
@@ -535,7 +562,7 @@ class JellyfinApiClient {
                 applyAuthHeaders(token)
                 parameter("UserId", userId)
                 parameter("Limit", limit)
-                parameter("Fields", "Overview,RunTimeTicks,UserData,SeriesName,SeasonName,SeriesId")
+                parameter("Fields", "PrimaryImageAspectRatio,RunTimeTicks,UserData,SeriesName,SeasonName,SeriesId,ImageTags,BackdropImageTags")
             }
             if (response.status.isSuccess()) {
                 response.body<JellyfinItemsResponse>().items
@@ -552,7 +579,7 @@ class JellyfinApiClient {
                 applyAuthHeaders(token)
                 if (parentId != null) parameter("ParentId", parentId)
                 parameter("Limit", limit)
-                parameter("Fields", "Overview,RunTimeTicks,UserData,ProductionYear")
+                parameter("Fields", "PrimaryImageAspectRatio,RunTimeTicks,UserData,ProductionYear,ImageTags,BackdropImageTags")
             }
             if (response.status.isSuccess()) {
                 response.body<List<JellyfinItem>>()
@@ -585,25 +612,61 @@ class JellyfinApiClient {
         sortOrder: String = "Ascending",
         includeItemTypes: String? = null
     ): Result<List<JellyfinItem>> {
+        return getLibraryItemsPage(
+            serverUrl = serverUrl,
+            token = token,
+            userId = userId,
+            parentId = parentId,
+            sortBy = sortBy,
+            sortOrder = sortOrder,
+            includeItemTypes = includeItemTypes
+        ).map { it.items }
+    }
+
+    suspend fun getLibraryItemsPage(
+        serverUrl: String,
+        token: String,
+        userId: String,
+        parentId: String,
+        sortBy: String = "SortName",
+        sortOrder: String = "Ascending",
+        includeItemTypes: String? = null,
+        startIndex: Int? = null,
+        limit: Int? = null,
+        includeOverview: Boolean = true
+    ): Result<LibraryItemsPage> {
         return runCatching {
             val url = "${serverUrl.trimEnd('/')}/Users/$userId/Items"
+            val fields = if (includeOverview) {
+                "Overview,RunTimeTicks,UserData,ProductionYear,CommunityRating,Genres,ImageTags,BackdropImageTags"
+            } else {
+                "RunTimeTicks,UserData,ProductionYear,CommunityRating,ImageTags,BackdropImageTags"
+            }
             val response: HttpResponse = client.get(url) {
                 applyAuthHeaders(token)
                 parameter("ParentId", parentId)
                 parameter("Recursive", true)
                 parameter("SortBy", sortBy)
                 parameter("SortOrder", sortOrder)
+                if (startIndex != null) parameter("StartIndex", startIndex)
+                if (limit != null) parameter("Limit", limit)
                 if (!includeItemTypes.isNullOrBlank()) {
                     parameter("IncludeItemTypes", includeItemTypes)
                 } else {
                     parameter("ExcludeItemTypes", "Folder,CollectionFolder,UserView,Season,Episode")
                 }
-                parameter("Fields", "Overview,RunTimeTicks,UserData,ProductionYear,CommunityRating,Genres,ImageTags,BackdropImageTags,Width,Height")
+                parameter("Fields", fields)
+                parameter("EnableImages", true)
+                parameter("EnableTotalRecordCount", true)
             }
             if (response.status.isSuccess()) {
-                response.body<JellyfinItemsResponse>().items.filter { it.id != parentId }
+                val body = response.body<JellyfinItemsResponse>()
+                LibraryItemsPage(
+                    items = body.items.filter { it.id != parentId },
+                    totalRecordCount = body.totalRecordCount
+                )
             } else {
-                emptyList()
+                LibraryItemsPage(emptyList(), 0)
             }
         }
     }
@@ -619,10 +682,12 @@ class JellyfinApiClient {
             val response: HttpResponse = client.get(url) {
                 applyAuthHeaders(token)
                 parameter("UserId", userId)
-                parameter("Fields", "Overview,RunTimeTicks,UserData,ProductionYear,CommunityRating,ImageTags,BackdropImageTags,ChildCount")
+                parameter("Fields", "RunTimeTicks,UserData,ProductionYear,ImageTags,ChildCount")
             }
             if (response.status.isSuccess()) {
-                response.body<JellyfinItemsResponse>().items
+                val items = response.body<JellyfinItemsResponse>().items
+                seasonsCache["${serverUrl.trimEnd('/')}|$userId|$seriesId"] = items
+                items
             } else {
                 emptyList()
             }
@@ -642,10 +707,12 @@ class JellyfinApiClient {
                 applyAuthHeaders(token)
                 parameter("UserId", userId)
                 if (!seasonId.isNullOrEmpty()) parameter("SeasonId", seasonId)
-                parameter("Fields", "Overview,RunTimeTicks,UserData,ProductionYear,CommunityRating,MediaSources,ImageTags,BackdropImageTags,IndexNumber,ParentIndexNumber,CriticRating,OfficialRating")
+                parameter("Fields", "Overview,RunTimeTicks,UserData,ProductionYear,CommunityRating,ImageTags,IndexNumber,ParentIndexNumber,SeriesId,SeriesName")
             }
             if (response.status.isSuccess()) {
-                response.body<JellyfinItemsResponse>().items
+                val items = response.body<JellyfinItemsResponse>().items
+                episodesCache["${serverUrl.trimEnd('/')}|$userId|$seriesId|${seasonId.orEmpty()}"] = items
+                items
             } else {
                 emptyList()
             }
@@ -662,9 +729,15 @@ class JellyfinApiClient {
             val response: HttpResponse = client.get(url) {
                 applyAuthHeaders(token)
                 parameter("UserId", userId)
+                parameter("EnableUserData", false)
+                parameter("AddCurrentProgram", false)
+                parameter("EnableImageTypes", "Primary")
+                parameter("Fields", "PrimaryImageAspectRatio")
             }
             if (response.status.isSuccess()) {
-                response.body<JellyfinItemsResponse>().items
+                val items = response.body<JellyfinItemsResponse>().items
+                liveChannelsCache["${serverUrl.trimEnd('/')}|$userId"] = items
+                items
             } else {
                 emptyList()
             }
@@ -674,7 +747,8 @@ class JellyfinApiClient {
     suspend fun getLiveTvAiringPrograms(
         serverUrl: String,
         token: String,
-        userId: String
+        userId: String,
+        limit: Int = 50
     ): Result<List<JellyfinItem>> {
         return runCatching {
             val url = "${serverUrl.trimEnd('/')}/LiveTv/Programs"
@@ -684,8 +758,12 @@ class JellyfinApiClient {
                 parameter("IsAiring", true)
                 parameter("SortBy", "StartDate")
                 parameter("SortOrder", "Ascending")
+                parameter("Limit", limit)
                 parameter("EnableImages", true)
-                parameter("EnableTotalRecordCount", true)
+                parameter("EnableImageTypes", "Primary")
+                parameter("EnableUserData", false)
+                parameter("EnableTotalRecordCount", false)
+                parameter("Fields", "ChannelId,PrimaryImageAspectRatio")
             }
             if (response.status.isSuccess()) {
                 response.body<JellyfinItemsResponse>().items
@@ -741,7 +819,9 @@ class JellyfinApiClient {
                 parameter("Fields", "Overview,MediaSources,RunTimeTicks,UserData,ProductionYear,CommunityRating,CriticRating,OfficialRating,People,ProviderIds,Genres,Taglines,Width,Height,Container")
             }
             if (response.status.isSuccess()) {
-                response.body<JellyfinItem>()
+                val fetched = response.body<JellyfinItem>()
+                itemCache["${serverUrl.trimEnd('/')}|$userId|$itemId"] = fetched
+                fetched
             } else {
                 throw Exception("No se pudo obtener el elemento: ${response.status}")
             }
@@ -790,7 +870,9 @@ class JellyfinApiClient {
                 parameter("Fields", "ProductionYear,CommunityRating,ImageTags,BackdropImageTags,RunTimeTicks,UserData")
             }
             if (response.status.isSuccess()) {
-                response.body<com.lollifin.app.data.model.JellyfinItemsResponse>().items
+                val items = response.body<com.lollifin.app.data.model.JellyfinItemsResponse>().items
+                similarCache["${serverUrl.trimEnd('/')}|$userId|$itemId"] = items
+                items
             } else {
                 emptyList()
             }
@@ -819,29 +901,48 @@ class JellyfinApiClient {
         }
     }
 
-    fun getImageUrl(serverUrl: String, itemId: String, tag: String? = null, imageType: String = "Primary", maxWidth: Int = 400): String {
+    fun getImageUrl(
+        serverUrl: String,
+        itemId: String,
+        tag: String? = null,
+        imageType: String = "Primary",
+        maxWidth: Int = 260,
+        quality: Int = 74
+    ): String {
         val tagQuery = if (!tag.isNullOrEmpty()) "&tag=$tag" else ""
-        return "${serverUrl.trimEnd('/')}/Items/$itemId/Images/$imageType?maxWidth=$maxWidth$tagQuery"
+        return "${serverUrl.trimEnd('/')}/Items/$itemId/Images/$imageType?maxWidth=$maxWidth&quality=$quality&format=Webp&EnableImageEnhancers=false$tagQuery"
     }
 
     fun getSplashscreenUrl(serverUrl: String): String {
         return "${serverUrl.trimEnd('/')}/Branding/Splashscreen"
     }
 
-    fun getPosterUrl(serverUrl: String, itemId: String, tag: String? = null, maxWidth: Int = 400): String {
+    fun getPosterUrl(
+        serverUrl: String,
+        itemId: String,
+        tag: String? = null,
+        maxWidth: Int = 260,
+        quality: Int = 74
+    ): String {
         val tagQuery = if (!tag.isNullOrEmpty()) "&tag=$tag" else ""
-        return "${serverUrl.trimEnd('/')}/Items/$itemId/Images/Primary?maxWidth=$maxWidth$tagQuery"
+        return "${serverUrl.trimEnd('/')}/Items/$itemId/Images/Primary?maxWidth=$maxWidth&quality=$quality&format=Webp&EnableImageEnhancers=false$tagQuery"
     }
 
-    fun getBackdropUrl(serverUrl: String, itemId: String, tag: String? = null, maxWidth: Int = 1280): String {
+    fun getBackdropUrl(
+        serverUrl: String,
+        itemId: String,
+        tag: String? = null,
+        maxWidth: Int = 720,
+        quality: Int = 70
+    ): String {
         val tagQuery = if (!tag.isNullOrEmpty()) "&tag=$tag" else ""
-        return "${serverUrl.trimEnd('/')}/Items/$itemId/Images/Backdrop/0?maxWidth=$maxWidth$tagQuery"
+        return "${serverUrl.trimEnd('/')}/Items/$itemId/Images/Backdrop/0?maxWidth=$maxWidth&quality=$quality&format=Webp&EnableImageEnhancers=false$tagQuery"
     }
 
-    fun getPersonImageUrl(serverUrl: String, personName: String, maxWidth: Int = 300, imageTag: String? = null): String {
+    fun getPersonImageUrl(serverUrl: String, personName: String, maxWidth: Int = 160, imageTag: String? = null): String {
         val encodedName = java.net.URLEncoder.encode(personName, "UTF-8").replace("+", "%20")
         val tagQuery = if (!imageTag.isNullOrEmpty()) "&tag=$imageTag" else ""
-        return "${serverUrl.trimEnd('/')}/Persons/$encodedName/Images/Primary?maxWidth=$maxWidth&quality=90$tagQuery"
+        return "${serverUrl.trimEnd('/')}/Persons/$encodedName/Images/Primary?maxWidth=$maxWidth&quality=74&format=Webp&EnableImageEnhancers=false$tagQuery"
     }
 
     fun getStreamUrl(

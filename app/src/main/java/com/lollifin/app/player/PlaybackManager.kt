@@ -113,8 +113,9 @@ class PlaybackManager(
             var mimeType: String? = null
             var usedDirect = false
 
-            // Obtener PlaybackInfo para conocer URLs optimizadas de Jellyfin
-            val pbInfo = if (!userId.isNullOrEmpty()) {
+            // Evitar ida y vuelta extra de red en reproducción directa si el item ya trae sus MediaSources
+            val needsPlaybackInfo = isChannel || mode == StreamMode.HLS_TRANSCODE || item.mediaSources.isNullOrEmpty()
+            val pbInfo = if (needsPlaybackInfo && !userId.isNullOrEmpty()) {
                 apiClient.getPlaybackInfo(serverUrl, token, userId, item.id).getOrNull()
             } else null
             val mediaSource = pbInfo?.mediaSources?.firstOrNull() ?: item.mediaSources?.firstOrNull()
