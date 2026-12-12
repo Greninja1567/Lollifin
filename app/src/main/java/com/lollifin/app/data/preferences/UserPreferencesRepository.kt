@@ -125,6 +125,10 @@ data class UserSettings(
     val audioOutputProfile: AudioOutputProfile = AudioOutputProfile.STEREO,
     val audioEnhancementMode: AudioEnhancementMode = AudioEnhancementMode.OFF,
     val enableAudioPassthrough: Boolean = false,
+    val autoCheckUpdatesDaily: Boolean = true,
+    val lastUpdateCheckTimestampMs: Long = 0L,
+    val lastNotifiedUpdateVersion: String = "",
+    val lastDismissedUpdateVersion: String = "",
     val savedAccounts: List<SavedUserAccount> = emptyList(),
     val lastActiveTimestampMs: Long = 0L
 )
@@ -186,6 +190,10 @@ class UserPreferencesRepository(private val context: Context) {
         val AUDIO_OUTPUT_PROFILE = stringPreferencesKey("audio_output_profile")
         val AUDIO_ENHANCEMENT_MODE = stringPreferencesKey("audio_enhancement_mode")
         val ENABLE_AUDIO_PASSTHROUGH = booleanPreferencesKey("enable_audio_passthrough")
+        val AUTO_CHECK_UPDATES_DAILY = booleanPreferencesKey("auto_check_updates_daily")
+        val LAST_UPDATE_CHECK_TIMESTAMP_MS = longPreferencesKey("last_update_check_timestamp_ms")
+        val LAST_NOTIFIED_UPDATE_VERSION = stringPreferencesKey("last_notified_update_version")
+        val LAST_DISMISSED_UPDATE_VERSION = stringPreferencesKey("last_dismissed_update_version")
         val SAVED_ACCOUNTS = stringPreferencesKey("saved_accounts_json")
         val LAST_ACTIVE_TIMESTAMP_MS = longPreferencesKey("last_active_timestamp_ms")
     }
@@ -246,6 +254,10 @@ class UserPreferencesRepository(private val context: Context) {
             audioOutputProfile = try { AudioOutputProfile.valueOf(audioProfileString) } catch (_: Exception) { AudioOutputProfile.STEREO },
             audioEnhancementMode = try { AudioEnhancementMode.valueOf(audioEnhancementString) } catch (_: Exception) { AudioEnhancementMode.OFF },
             enableAudioPassthrough = preferences[Keys.ENABLE_AUDIO_PASSTHROUGH] ?: false,
+            autoCheckUpdatesDaily = preferences[Keys.AUTO_CHECK_UPDATES_DAILY] ?: true,
+            lastUpdateCheckTimestampMs = preferences[Keys.LAST_UPDATE_CHECK_TIMESTAMP_MS] ?: 0L,
+            lastNotifiedUpdateVersion = preferences[Keys.LAST_NOTIFIED_UPDATE_VERSION] ?: "",
+            lastDismissedUpdateVersion = preferences[Keys.LAST_DISMISSED_UPDATE_VERSION] ?: "",
             savedAccounts = syncedAccounts,
             lastActiveTimestampMs = preferences[Keys.LAST_ACTIVE_TIMESTAMP_MS] ?: 0L
         )
@@ -393,6 +405,30 @@ class UserPreferencesRepository(private val context: Context) {
     suspend fun setEnableAudioPassthrough(enabled: Boolean) {
         context.dataStore.edit { preferences ->
             preferences[Keys.ENABLE_AUDIO_PASSTHROUGH] = enabled
+        }
+    }
+
+    suspend fun setAutoCheckUpdatesDaily(enabled: Boolean) {
+        context.dataStore.edit { preferences ->
+            preferences[Keys.AUTO_CHECK_UPDATES_DAILY] = enabled
+        }
+    }
+
+    suspend fun recordUpdateCheck(timestampMs: Long) {
+        context.dataStore.edit { preferences ->
+            preferences[Keys.LAST_UPDATE_CHECK_TIMESTAMP_MS] = timestampMs
+        }
+    }
+
+    suspend fun setLastNotifiedUpdateVersion(version: String) {
+        context.dataStore.edit { preferences ->
+            preferences[Keys.LAST_NOTIFIED_UPDATE_VERSION] = version
+        }
+    }
+
+    suspend fun setLastDismissedUpdateVersion(version: String) {
+        context.dataStore.edit { preferences ->
+            preferences[Keys.LAST_DISMISSED_UPDATE_VERSION] = version
         }
     }
 

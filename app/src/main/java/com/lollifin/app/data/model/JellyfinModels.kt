@@ -1,8 +1,10 @@
 package com.lollifin.app.data.model
 
+import androidx.compose.runtime.Immutable
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
+@Immutable
 @Serializable
 data class JellyfinItem(
     @SerialName("Id") val id: String,
@@ -51,6 +53,7 @@ data class JellyfinItem(
         }
 }
 
+@Immutable
 @Serializable
 data class UserData(
     @SerialName("PlaybackPositionTicks") val playbackPositionTicks: Long? = null,
@@ -60,6 +63,7 @@ data class UserData(
     @SerialName("Key") val key: String? = null
 )
 
+@Immutable
 @Serializable
 data class MediaSource(
     @SerialName("Id") val id: String,
@@ -72,12 +76,14 @@ data class MediaSource(
     @SerialName("SupportsDirectPlay") val supportsDirectPlay: Boolean? = true
 )
 
+@Immutable
 @Serializable
 data class PlaybackInfoResponse(
     @SerialName("MediaSources") val mediaSources: List<MediaSource>? = null,
     @SerialName("PlaySessionId") val playSessionId: String? = null
 )
 
+@Immutable
 @Serializable
 data class PersonInfo(
     @SerialName("Name") val name: String,
@@ -87,6 +93,7 @@ data class PersonInfo(
     @SerialName("PrimaryImageTag") val primaryImageTag: String? = null
 )
 
+@Immutable
 @Serializable
 data class MediaStream(
     @SerialName("Index") val index: Int,
@@ -129,6 +136,7 @@ data class AuthResponse(
     @SerialName("ServerId") val serverId: String? = null
 )
 
+@Immutable
 @Serializable
 data class UserDto(
     @SerialName("Id") val id: String,

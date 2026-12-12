@@ -85,6 +85,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -101,6 +102,8 @@ import com.lollifin.app.ui.common.AppBackButton
 import com.lollifin.app.ui.common.rememberWindowAdaptiveProfile
 import com.lollifin.app.ui.common.tvFocusable
 import com.lollifin.app.ui.common.tvFocusBorder
+import com.lollifin.app.util.prefetchImages
+import com.lollifin.app.util.rememberFastImageRequest
 import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -134,10 +137,18 @@ fun SeasonEpisodesScreen(
     val backButtonFocusRequester = remember { FocusRequester() }
 
     var currentSeason by remember { mutableStateOf(season) }
-    var availableSeasons by remember { mutableStateOf<List<JellyfinItem>>(emptyList()) }
-    var episodes by remember { mutableStateOf<List<JellyfinItem>>(emptyList()) }
-    var isLoadingEpisodes by remember { mutableStateOf(true) }
-    var focusedEpisode by remember { mutableStateOf<JellyfinItem?>(null) }
+    val initialSeasons = remember(series.id) { apiClient.getCachedSeasons(serverUrl, userId, series.id) ?: emptyList() }
+    val initialEpisodes = remember(series.id, currentSeason.id) {
+        apiClient.getCachedEpisodes(serverUrl, userId, series.id, currentSeason.id) ?: emptyList()
+    }
+    var availableSeasons by remember { mutableStateOf(initialSeasons) }
+    var episodes by remember { mutableStateOf(initialEpisodes) }
+    var isLoadingEpisodes by remember { mutableStateOf(initialEpisodes.isEmpty()) }
+    var focusedEpisode by remember {
+        mutableStateOf(
+            initialEpisodes.firstOrNull { it.userData?.played != true } ?: initialEpisodes.firstOrNull()
+        )
+    }
     var viewMode by remember(initialViewMode) { mutableStateOf(initialViewMode) }
     var showSeasonSelector by remember { mutableStateOf(false) }
 
@@ -159,27 +170,44 @@ fun SeasonEpisodesScreen(
     // Cargar temporadas disponibles para la serie
     LaunchedEffect(series.id) {
         val seasonsRes = apiClient.getSeasons(serverUrl, token, userId, series.id)
-        availableSeasons = seasonsRes.getOrDefault(emptyList())
+        seasonsRes.onSuccess { if (it.isNotEmpty() || availableSeasons.isEmpty()) availableSeasons = it }
     }
 
-    // Cargar episodios de la temporada actual
+    // Cargar episodios de la temporada actual (instantáneo si ya está en caché + refresco en segundo plano)
     LaunchedEffect(currentSeason.id) {
-        isLoadingEpisodes = true
+        val cached = apiClient.getCachedEpisodes(serverUrl, userId, series.id, currentSeason.id)
+        if (!cached.isNullOrEmpty()) {
+            episodes = cached
+            if (focusedEpisode == null || cached.none { it.id == focusedEpisode?.id }) {
+                focusedEpisode = cached.firstOrNull { it.userData?.played != true } ?: cached.firstOrNull()
+            }
+            isLoadingEpisodes = false
+        } else {
+            isLoadingEpisodes = true
+        }
         val epResult = apiClient.getEpisodes(serverUrl, token, userId, series.id, currentSeason.id)
-        val loadedEpisodes = epResult.getOrDefault(emptyList())
-        episodes = loadedEpisodes
-
-        // Enfocar el primer capítulo no visto, o el primero de la lista
-        val initialEpisode = loadedEpisodes.firstOrNull { it.userData?.played != true } ?: loadedEpisodes.firstOrNull()
-        focusedEpisode = initialEpisode
+        val loadedEpisodes = epResult.getOrNull()
+        if (loadedEpisodes != null) {
+            episodes = loadedEpisodes
+            if (focusedEpisode == null || loadedEpisodes.none { it.id == focusedEpisode?.id }) {
+                val initialEpisode = loadedEpisodes.firstOrNull { it.userData?.played != true } ?: loadedEpisodes.firstOrNull()
+                focusedEpisode = initialEpisode
+            }
+        }
         isLoadingEpisodes = false
     }
 
-    // Actualizar streams de audio y subtítulos cuando cambia el episodio enfocado
+    // Actualizar streams de audio y subtítulos cuando cambia el episodio enfocado (bajo demanda para evitar sobrecarga masiva)
     LaunchedEffect(focusedEpisode?.id) {
         val ep = focusedEpisode
         if (ep != null) {
-            val streams = ep.mediaSources?.firstOrNull()?.mediaStreams ?: emptyList()
+            val cachedDetailed = apiClient.getCachedItem(serverUrl, userId, ep.id)
+            val sourceItem = when {
+                !ep.mediaSources.isNullOrEmpty() -> ep
+                cachedDetailed?.mediaSources?.isNotEmpty() == true -> cachedDetailed
+                else -> apiClient.getItem(serverUrl, token, userId, ep.id).getOrNull() ?: ep
+            }
+            val streams = sourceItem.mediaSources?.firstOrNull()?.mediaStreams ?: emptyList()
             audioStreams = streams.filter { it.type == "Audio" }
             subtitleStreams = streams.filter { it.type == "Subtitle" }
 
@@ -193,14 +221,29 @@ fun SeasonEpisodesScreen(
         }
     }
 
+    val context = LocalContext.current
+    LaunchedEffect(episodes) {
+        if (episodes.isNotEmpty()) {
+            prefetchImages(
+                context,
+                episodes.take(12).map { ep ->
+                    val t = ep.imageTags?.get("Primary") ?: ep.backdropImageTags?.firstOrNull()
+                    apiClient.getImageUrl(serverUrl, ep.id, t, maxWidth = 340)
+                },
+                340,
+                192
+            )
+        }
+    }
+
     // URL dinámica para el fondo: miniatura del episodio enfocado, o fondo de la temporada/serie
     val dynamicBackgroundUrl = remember(focusedEpisode, currentSeason, series) {
         focusedEpisode?.let { ep ->
             val tag = ep.backdropImageTags?.firstOrNull() ?: ep.imageTags?.get("Primary")
-            if (tag != null) apiClient.getImageUrl(serverUrl, ep.id, tag, maxWidth = 1920)
+            if (tag != null) apiClient.getImageUrl(serverUrl, ep.id, tag, maxWidth = 720, quality = 70)
             else null
         } ?: currentSeason.imageTags?.get("Primary")?.let { tag ->
-            apiClient.getImageUrl(serverUrl, currentSeason.id, tag, maxWidth = 1920)
+            apiClient.getImageUrl(serverUrl, currentSeason.id, tag, maxWidth = 720, quality = 70)
         } ?: apiClient.getBackdropUrl(serverUrl, series.id, series.backdropImageTags?.firstOrNull())
     }
 
@@ -1299,7 +1342,7 @@ private fun EpisodeCarouselCard(
     }
 
     val thumbTag = episode.imageTags?.get("Primary") ?: episode.backdropImageTags?.firstOrNull()
-    val thumbUrl = apiClient.getImageUrl(serverUrl, episode.id, thumbTag, maxWidth = 500)
+    val thumbUrl = apiClient.getImageUrl(serverUrl, episode.id, thumbTag, maxWidth = 340)
     val progress = episode.playbackPositionPercent
     val isPlayed = episode.userData?.played == true
 
@@ -1462,7 +1505,7 @@ private fun EpisodeListItem(
 ) {
     val extendedColors = LocalLollifinColors.current
     val thumbTag = episode.imageTags?.get("Primary") ?: episode.backdropImageTags?.firstOrNull()
-    val thumbUrl = apiClient.getImageUrl(serverUrl, episode.id, thumbTag, maxWidth = 300)
+    val thumbUrl = apiClient.getImageUrl(serverUrl, episode.id, thumbTag, maxWidth = 220)
 
     val interactionSource = remember { MutableInteractionSource() }
     val isFocused by interactionSource.collectIsFocusedAsState()

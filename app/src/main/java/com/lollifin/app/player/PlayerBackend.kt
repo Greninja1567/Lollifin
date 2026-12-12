@@ -12,9 +12,12 @@ import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.TrackSelectionParameters
 import androidx.media3.common.Tracks
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.okhttp.OkHttpDataSource
+import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
+import com.lollifin.app.data.network.AppNetworkClient
 import com.lollifin.app.data.preferences.AudioEnhancementMode
 import com.lollifin.app.data.preferences.AudioOutputProfile
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -96,12 +99,18 @@ class Media3PlayerBackend(context: Context) : PlayerBackend {
 
     private val httpHeaders = mutableMapOf<String, String>()
 
-    private val httpDataSourceFactory = androidx.media3.datasource.DefaultHttpDataSource.Factory()
+    private val httpDataSourceFactory = OkHttpDataSource.Factory(AppNetworkClient.streamOkHttpClient)
         .setUserAgent("Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36 Lollifin/1.0")
-        .setConnectTimeoutMs(30_000)
-        .setReadTimeoutMs(30_000)
-        .setAllowCrossProtocolRedirects(true)
-        .setKeepPostFor302Redirects(true)
+
+    private val loadControl = DefaultLoadControl.Builder()
+        .setBufferDurationsMs(
+            12_000, // minBufferMs
+            40_000, // maxBufferMs
+            750,    // bufferForPlaybackMs: arranque rápido (<1s)
+            1_800   // bufferForPlaybackAfterRebufferMs
+        )
+        .setPrioritizeTimeOverSizeThresholds(true)
+        .build()
 
     override fun setAuthToken(token: String?) {
         httpHeaders.clear()
@@ -121,6 +130,7 @@ class Media3PlayerBackend(context: Context) : PlayerBackend {
     val exoPlayer: ExoPlayer = ExoPlayer.Builder(context, renderersFactory)
         .setMediaSourceFactory(mediaSourceFactory)
         .setTrackSelector(trackSelector)
+        .setLoadControl(loadControl)
         .setAudioAttributes(
             AudioAttributes.Builder()
                 .setUsage(C.USAGE_MEDIA)

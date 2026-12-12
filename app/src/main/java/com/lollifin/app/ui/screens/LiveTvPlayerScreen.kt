@@ -224,9 +224,18 @@ fun LiveTvPlayerScreen(
         )
     }
 
-    var channels by remember { mutableStateOf<List<JellyfinItem>>(emptyList()) }
-    var currentChannelIndex by remember { mutableIntStateOf(0) }
-    var isLoadingChannels by remember { mutableStateOf(true) }
+    val cachedChannels = remember(serverUrl, userId) {
+        apiClient.getCachedLiveTvChannels(serverUrl, userId) ?: emptyList()
+    }
+    var channels by remember { mutableStateOf(cachedChannels) }
+    var currentChannelIndex by remember {
+        mutableIntStateOf(
+            if (initialChannel != null && cachedChannels.isNotEmpty()) {
+                cachedChannels.indexOfFirst { it.id == initialChannel.id }.coerceAtLeast(0)
+            } else 0
+        )
+    }
+    var isLoadingChannels by remember { mutableStateOf(cachedChannels.isEmpty()) }
 
     var isDrawerOpen by remember { mutableStateOf(false) }
 
@@ -256,20 +265,19 @@ fun LiveTvPlayerScreen(
         }
     }
 
-    // Cargar canales de TV en Vivo
+    // Cargar canales de TV en Vivo (con inicio instantáneo desde caché + sincronización en segundo plano)
     LaunchedEffect(Unit) {
         val result = apiClient.getLiveTvChannels(serverUrl, token, userId)
-        val loadedChannels = result.getOrDefault(emptyList())
-        channels = loadedChannels
-        isLoadingChannels = false
-
-        if (loadedChannels.isNotEmpty()) {
-            val initialIdx = if (initialChannel != null) {
-                val idx = loadedChannels.indexOfFirst { it.id == initialChannel.id }
-                if (idx >= 0) idx else 0
+        val loadedChannels = result.getOrNull()
+        if (!loadedChannels.isNullOrEmpty()) {
+            val activeChannelId = channels.getOrNull(currentChannelIndex)?.id ?: initialChannel?.id
+            channels = loadedChannels
+            val resolvedIdx = if (activeChannelId != null) {
+                loadedChannels.indexOfFirst { it.id == activeChannelId }.coerceAtLeast(0)
             } else 0
-            currentChannelIndex = initialIdx
+            currentChannelIndex = resolvedIdx
         }
+        isLoadingChannels = false
     }
 
     // Cambiar de canal con zapping circular
@@ -679,7 +687,9 @@ fun LiveTvPlayerScreen(
                 .zIndex(10f)
         ) {
             val ch = currentChannel ?: return@AnimatedVisibility
-            val logoUrl = "${serverUrl.trimEnd('/')}/Items/${ch.id}/Images/Primary?maxWidth=220"
+            val logoTag = ch.imageTags?.get("Primary")
+            val logoUrl = "${serverUrl.trimEnd('/')}/Items/${ch.id}/Images/Primary?maxWidth=180&quality=74&format=Webp&EnableImageEnhancers=false" +
+                if (!logoTag.isNullOrEmpty()) "&tag=$logoTag" else ""
             val channelNum = ch.channelNumber ?: "${currentChannelIndex + 1}"
 
             Card(
@@ -1105,7 +1115,9 @@ private fun LiveTvDrawerChannelItem(
         label = "drawerItemScale"
     )
 
-    val logoUrl = "${serverUrl.trimEnd('/')}/Items/${channel.id}/Images/Primary?maxWidth=180"
+    val logoTag = channel.imageTags?.get("Primary")
+    val logoUrl = "${serverUrl.trimEnd('/')}/Items/${channel.id}/Images/Primary?maxWidth=180&quality=74&format=Webp&EnableImageEnhancers=false" +
+        if (!logoTag.isNullOrEmpty()) "&tag=$logoTag" else ""
     val channelNum = channel.channelNumber ?: "${index + 1}"
 
     Card(

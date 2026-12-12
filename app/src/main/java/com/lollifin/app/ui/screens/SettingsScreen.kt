@@ -1,6 +1,12 @@
 package com.lollifin.app.ui.screens
 
+import android.Manifest
+import android.content.pm.PackageManager
+import android.os.Build
 import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -45,6 +51,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -70,12 +77,16 @@ import com.lollifin.app.data.preferences.PlayerEngineOption
 import com.lollifin.app.data.preferences.UserSettings
 import com.lollifin.app.data.update.AppUpdateCheckResult
 import com.lollifin.app.data.update.GitHubUpdateChecker
+import com.lollifin.app.data.update.UpdateScheduler
 import com.lollifin.app.ui.common.AppBackButton
 import com.lollifin.app.ui.common.rememberWindowAdaptiveProfile
 import com.lollifin.app.ui.common.tvFocusBorder
 import com.lollifin.app.ui.common.tvFocusable
 import kotlinx.coroutines.launch
 import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -91,6 +102,8 @@ fun SettingsScreen(
     onSelectAudioOutputProfile: (AudioOutputProfile) -> Unit = {},
     onSelectAudioEnhancementMode: (AudioEnhancementMode) -> Unit = {},
     onToggleAudioPassthrough: (Boolean) -> Unit = {},
+    onToggleAutoCheckUpdatesDaily: (Boolean) -> Unit = {},
+    autoCheckUpdatesOnOpen: Boolean = false,
     onLogout: () -> Unit,
     onBack: () -> Unit
 ) {
@@ -102,6 +115,10 @@ fun SettingsScreen(
     val updateChecker = remember(apiClient) { GitHubUpdateChecker(apiClient.client) }
     val installedVersion = remember { GitHubUpdateChecker.getInstalledVersion(context) }
 
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { }
+
     var isCheckingUpdates by remember { mutableStateOf(false) }
     var updateResult by remember { mutableStateOf<AppUpdateCheckResult?>(null) }
     var updateError by remember { mutableStateOf<String?>(null) }
@@ -109,6 +126,32 @@ fun SettingsScreen(
     var downloadProgress by remember { mutableFloatStateOf(0f) }
     var downloadedApkFile by remember { mutableStateOf<File?>(null) }
     var downloadError by remember { mutableStateOf<String?>(null) }
+
+    fun runManualUpdateCheck() {
+        if (!isCheckingUpdates && !isDownloadingApk) {
+            isCheckingUpdates = true
+            updateError = null
+            downloadError = null
+            downloadedApkFile = null
+            scope.launch {
+                val res = updateChecker.checkForUpdates(context)
+                isCheckingUpdates = false
+                res.fold(
+                    onSuccess = { result -> updateResult = result },
+                    onFailure = { ex ->
+                        updateResult = null
+                        updateError = ex.message ?: "No se pudieron consultar actualizaciones en GitHub."
+                    }
+                )
+            }
+        }
+    }
+
+    LaunchedEffect(autoCheckUpdatesOnOpen) {
+        if (autoCheckUpdatesOnOpen && updateResult == null && !isCheckingUpdates) {
+            runManualUpdateCheck()
+        }
+    }
 
     Box(
         modifier = Modifier
@@ -716,29 +759,62 @@ fun SettingsScreen(
 
                 Spacer(modifier = Modifier.height(14.dp))
 
+                // Opción: Búsqueda automática diaria y notificación
+                val dailyToggleInteraction = remember { MutableInteractionSource() }
+                val handleDailyToggle: (Boolean) -> Unit = { newVal ->
+                    onToggleAutoCheckUpdatesDaily(newVal)
+                    UpdateScheduler.syncSchedule(context, newVal)
+                    if (newVal && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        val granted = ContextCompat.checkSelfPermission(
+                            context,
+                            Manifest.permission.POST_NOTIFICATIONS
+                        ) == PackageManager.PERMISSION_GRANTED
+                        if (!granted) {
+                            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                        }
+                    }
+                }
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .tvFocusable(
+                            interactionSource = dailyToggleInteraction,
+                            shape = RoundedCornerShape(10.dp),
+                            scaleOnFocus = 1.015f,
+                            onClick = { handleDailyToggle(!currentSettings.autoCheckUpdatesDaily) }
+                        )
+                        .padding(horizontal = 4.dp, vertical = 6.dp)
+                ) {
+                    Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                        Text(
+                            text = "Buscar actualizaciones todos los días",
+                            style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        Text(
+                            text = if (currentSettings.lastUpdateCheckTimestampMs > 0L) {
+                                val fmt = remember { SimpleDateFormat("dd/MM/yyyy HH:mm", Locale.getDefault()) }
+                                "Notificar si hay una nueva versión. Última revisión: ${fmt.format(Date(currentSettings.lastUpdateCheckTimestampMs))}"
+                            } else {
+                                "Comprueba diariamente en segundo plano y envía una notificación si hay nueva versión."
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Switch(
+                        checked = currentSettings.autoCheckUpdatesDaily,
+                        onCheckedChange = { handleDailyToggle(it) }
+                    )
+                }
+
+                Spacer(modifier = Modifier.height(14.dp))
+
                 val checkBtnSource = remember { MutableInteractionSource() }
                 Button(
-                    onClick = {
-                        if (!isCheckingUpdates && !isDownloadingApk) {
-                            isCheckingUpdates = true
-                            updateError = null
-                            downloadError = null
-                            downloadedApkFile = null
-                            scope.launch {
-                                val res = updateChecker.checkForUpdates(context)
-                                isCheckingUpdates = false
-                                res.fold(
-                                    onSuccess = { result ->
-                                        updateResult = result
-                                    },
-                                    onFailure = { ex ->
-                                        updateResult = null
-                                        updateError = ex.message ?: "No se pudieron consultar actualizaciones en GitHub."
-                                    }
-                                )
-                            }
-                        }
-                    },
+                    onClick = { runManualUpdateCheck() },
                     enabled = !isCheckingUpdates && !isDownloadingApk,
                     interactionSource = checkBtnSource,
                     shape = RoundedCornerShape(8.dp),

@@ -115,6 +115,7 @@ import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import com.lollifin.app.R
 import com.lollifin.app.data.api.JellyfinApiClient
+import com.lollifin.app.data.cache.AppDiskCache
 import com.lollifin.app.data.model.JellyfinItem
 import com.lollifin.app.data.model.PublicSystemInfo
 import com.lollifin.app.data.model.QuickConnectResult
@@ -129,6 +130,7 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import com.lollifin.app.ui.common.tvFocusable
 import com.lollifin.app.ui.common.tvFocusBorder
 import com.lollifin.app.ui.common.rememberWindowAdaptiveProfile
+import com.lollifin.app.util.prefetchImages
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -136,14 +138,22 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.serialization.Serializable
 
+@Serializable
+private data class CachedLibrarySection(
+    val library: JellyfinItem,
+    val items: List<JellyfinItem>
+)
+
+@Serializable
 private data class HomeSessionCacheEntry(
     val popularMovies: List<JellyfinItem> = emptyList(),
     val libraries: List<JellyfinItem> = emptyList(),
     val liveTvChannels: List<JellyfinItem> = emptyList(),
     val resumeItems: List<JellyfinItem> = emptyList(),
     val nextUpItems: List<JellyfinItem> = emptyList(),
-    val librarySections: List<Pair<JellyfinItem, List<JellyfinItem>>> = emptyList(),
+    val librarySections: List<CachedLibrarySection> = emptyList(),
     val userProfile: UserDto? = null,
     val serverInfo: PublicSystemInfo? = null
 ) {
@@ -212,10 +222,27 @@ fun HomeScreen(
     var showUserMenu by remember { mutableStateOf(false) }
 
     val scope = rememberCoroutineScope()
+    val context = LocalContext.current
     val extendedColors = LocalLollifinColors.current
     val adaptiveProfile = rememberWindowAdaptiveProfile()
 
     LaunchedEffect(cacheKey, refreshTrigger) {
+        if (initialCached == null) {
+            AppDiskCache.read<HomeSessionCacheEntry>("home|$cacheKey")?.let { diskEntry ->
+                if (diskEntry.hasContent) {
+                    homeSessionCache[cacheKey] = diskEntry
+                    if (popularMovies.isEmpty()) popularMovies = diskEntry.popularMovies
+                    if (libraries.isEmpty()) libraries = diskEntry.libraries
+                    if (liveTvChannels.isEmpty()) liveTvChannels = diskEntry.liveTvChannels
+                    if (resumeItems.isEmpty()) resumeItems = diskEntry.resumeItems
+                    if (nextUpItems.isEmpty()) nextUpItems = diskEntry.nextUpItems
+                    if (librarySections.isEmpty()) librarySections = diskEntry.librarySections
+                    if (userProfile == null) userProfile = diskEntry.userProfile
+                    if (serverInfo == null) serverInfo = diskEntry.serverInfo
+                    isLoading = false
+                }
+            }
+        }
         val hadWarmContent = initialCached?.hasContent == true ||
             popularMovies.isNotEmpty() || libraries.isNotEmpty() || librarySections.isNotEmpty()
         if (!hadWarmContent) {
@@ -231,6 +258,12 @@ fun HomeScreen(
             val liveDef = async { fetchWithRetry { apiClient.getLiveTvChannelsWithAiringPrograms(serverUrl, token, userId) } }
             val resumeDef = async { fetchWithRetry { apiClient.getResumeItems(serverUrl, token, userId) } }
             val nextUpDef = async { fetchWithRetry { apiClient.getNextUp(serverUrl, token, userId) } }
+
+            fun revealIfReady() {
+                if (isLoading && (popularMovies.isNotEmpty() || libraries.isNotEmpty() || resumeItems.isNotEmpty() || nextUpItems.isNotEmpty() || librarySections.isNotEmpty())) {
+                    isLoading = false
+                }
+            }
 
             launch {
                 userDef.await().onSuccess { loadedUser ->
@@ -253,23 +286,38 @@ fun HomeScreen(
                 val libs = viewsRes.getOrNull()
                 if (libs != null) {
                     libraries = libs
-                    val existingByLibId = librarySections.associate { it.first.id to it.second }
-                    val fetchedSections = libs
-                        .filter { it.collectionType != "livetv" }
-                        .map { lib ->
-                            async {
-                                val res = fetchWithRetry {
-                                    apiClient.getLatestItems(serverUrl, token, userId, parentId = lib.id, limit = 16)
+                    revealIfReady()
+                    val existingByLibId = librarySections.associate { it.library.id to it.items }
+                    val targetLibs = libs.filter { it.collectionType != "livetv" }
+                    val fetchedByLibId = java.util.concurrent.ConcurrentHashMap<String, List<JellyfinItem>>()
+                    targetLibs.forEach { lib ->
+                        existingByLibId[lib.id]?.let { if (it.isNotEmpty()) fetchedByLibId[lib.id] = it }
+                    }
+
+                    targetLibs.map { lib ->
+                        async {
+                            val res = fetchWithRetry {
+                                apiClient.getLatestItems(serverUrl, token, userId, parentId = lib.id, limit = 14)
+                            }
+                            val items = res.getOrNull() ?: existingByLibId[lib.id] ?: emptyList()
+                            if (items.isNotEmpty()) {
+                                fetchedByLibId[lib.id] = items
+                                val ordered = targetLibs.mapNotNull { l ->
+                                    fetchedByLibId[l.id]?.takeIf { it.isNotEmpty() }?.let { CachedLibrarySection(l, it) }
                                 }
-                                val items = res.getOrNull() ?: existingByLibId[lib.id] ?: emptyList()
-                                if (items.isNotEmpty()) lib to items else null
+                                if (ordered.isNotEmpty()) {
+                                    librarySections = ordered
+                                    revealIfReady()
+                                }
                             }
                         }
-                        .awaitAll()
-                        .filterNotNull()
+                    }.awaitAll()
 
-                    if (fetchedSections.isNotEmpty() || librarySections.isEmpty()) {
-                        librarySections = fetchedSections
+                    val finalOrdered = targetLibs.mapNotNull { l ->
+                        fetchedByLibId[l.id]?.takeIf { it.isNotEmpty() }?.let { CachedLibrarySection(l, it) }
+                    }
+                    if (finalOrdered.isNotEmpty() || librarySections.isEmpty()) {
+                        librarySections = finalOrdered
                     }
                 }
             }
@@ -278,6 +326,17 @@ fun HomeScreen(
                 popularDef.await().onSuccess { list ->
                     if (list.isNotEmpty() || popularMovies.isEmpty()) {
                         popularMovies = list
+                        revealIfReady()
+                        prefetchImages(
+                            context,
+                            list.take(5).map { movie ->
+                                val bTag = movie.backdropImageTags?.firstOrNull() ?: movie.imageTags?.get("Backdrop")
+                                if (!bTag.isNullOrEmpty()) apiClient.getBackdropUrl(serverUrl, movie.seriesId ?: movie.id, bTag)
+                                else apiClient.getImageUrl(serverUrl, movie.id, movie.imageTags?.get("Primary"), maxWidth = 720, quality = 70)
+                            },
+                            720,
+                            405
+                        )
                     }
                 }
             }
@@ -285,18 +344,21 @@ fun HomeScreen(
             val liveJob = launch {
                 liveDef.await().onSuccess { list ->
                     liveTvChannels = list
+                    revealIfReady()
                 }
             }
 
             val resumeJob = launch {
                 resumeDef.await().onSuccess { list ->
                     resumeItems = list
+                    revealIfReady()
                 }
             }
 
             val nextUpJob = launch {
                 nextUpDef.await().onSuccess { list ->
                     nextUpItems = list
+                    revealIfReady()
                 }
             }
 
@@ -315,6 +377,7 @@ fun HomeScreen(
             )
             if (updatedCache.hasContent) {
                 homeSessionCache[cacheKey] = updatedCache
+                launch { AppDiskCache.write("home|$cacheKey", updatedCache) }
                 loadError = null
             } else {
                 loadError = "No se pudo cargar el contenido del servidor. Verifica tu conexión."
@@ -343,10 +406,12 @@ fun HomeScreen(
     val listState = rememberLazyListState()
     val primaryPlayFocusRequester = remember { FocusRequester() }
     val avatarFocusRequester = remember { FocusRequester() }
+    var hasRequestedInitialFocus by remember(cacheKey) { mutableStateOf(false) }
 
-    LaunchedEffect(isLoading, adaptiveProfile.isTv, carouselStyle) {
-        if (!isLoading && adaptiveProfile.isTv) {
-            kotlinx.coroutines.delay(250L)
+    LaunchedEffect(isLoading, adaptiveProfile.isTv, carouselStyle, popularMovies.isNotEmpty()) {
+        if (!isLoading && adaptiveProfile.isTv && !hasRequestedInitialFocus) {
+            hasRequestedInitialFocus = true
+            kotlinx.coroutines.delay(200L)
             try {
                 listState.scrollToItem(0, 0)
                 primaryPlayFocusRequester.requestFocus()
@@ -390,7 +455,7 @@ fun HomeScreen(
                 popularMovies.isNotEmpty() -> popularMovies
                 resumeItems.isNotEmpty() -> resumeItems
                 nextUpItems.isNotEmpty() -> nextUpItems
-                else -> librarySections.firstOrNull()?.second ?: emptyList()
+                else -> librarySections.firstOrNull()?.items ?: emptyList()
             }
 
             @OptIn(ExperimentalFoundationApi::class)
@@ -461,7 +526,7 @@ fun HomeScreen(
                             horizontalPadding = adaptiveProfile.horizontalPadding,
                             onItemClick = onOpenLibrary,
                             getImageUrl = { lib ->
-                                apiClient.getImageUrl(serverUrl, lib.id, lib.imageTags?.get("Primary"), maxWidth = 400)
+                                apiClient.getImageUrl(serverUrl, lib.id, lib.imageTags?.get("Primary"), maxWidth = 320)
                             }
                         )
                     }
@@ -503,7 +568,7 @@ fun HomeScreen(
                                 items(liveTvChannels, key = { it.id }) { channel ->
                                     FocusableItemCard(
                                         item = channel,
-                                        imageUrl = apiClient.getImageUrl(serverUrl, channel.id, channel.imageTags?.get("Primary"), maxWidth = 400),
+                                        imageUrl = apiClient.getImageUrl(serverUrl, channel.id, channel.imageTags?.get("Primary"), maxWidth = 320),
                                         cardWidth = adaptiveProfile.thumbCardWidth,
                                         orientation = CardOrientation.THUMB,
                                         onClick = {
@@ -542,7 +607,7 @@ fun HomeScreen(
                                 }
                             },
                             getImageUrl = { item ->
-                                apiClient.getImageUrl(serverUrl, item.id, item.imageTags?.get("Primary"), maxWidth = 500)
+                                apiClient.getImageUrl(serverUrl, item.id, item.imageTags?.get("Primary"), maxWidth = 360)
                             }
                         )
                     }
@@ -566,7 +631,7 @@ fun HomeScreen(
                                 }
                             },
                             getImageUrl = { item ->
-                                apiClient.getImageUrl(serverUrl, item.id, item.imageTags?.get("Primary"), maxWidth = 500)
+                                apiClient.getImageUrl(serverUrl, item.id, item.imageTags?.get("Primary"), maxWidth = 360)
                             }
                         )
                     }
@@ -575,7 +640,13 @@ fun HomeScreen(
                 // ==========================================
                 // SECCIÓN 5: SECCIONES DINÁMICAS POR BIBLIOTECA
                 // ==========================================
-                items(librarySections, key = { it.first.id }) { (library, items) ->
+                items(
+                    items = librarySections,
+                    key = { it.library.id },
+                    contentType = { "swimlane" }
+                ) { section ->
+                    val library = section.library
+                    val items = section.items
                     val isMovieOrShow = library.collectionType == "movies" || library.collectionType == "tvshows"
                     val orientation = if (isMovieOrShow) CardOrientation.POSTER else CardOrientation.THUMB
                     val width = if (isMovieOrShow) adaptiveProfile.posterCardWidth else adaptiveProfile.thumbCardWidth
@@ -595,7 +666,7 @@ fun HomeScreen(
                         horizontalPadding = adaptiveProfile.horizontalPadding,
                         onItemClick = onItemClick,
                         getImageUrl = { item ->
-                            apiClient.getImageUrl(serverUrl, item.id, item.imageTags?.get("Primary"), maxWidth = 320)
+                            apiClient.getImageUrl(serverUrl, item.id, item.imageTags?.get("Primary"), maxWidth = 240)
                         }
                     )
                 }
@@ -1085,7 +1156,7 @@ private fun CinematicHeroCarousel(
             val backdropUrl = if (!backdropTag.isNullOrEmpty()) {
                 apiClient.getBackdropUrl(serverUrl, movie.seriesId ?: movie.id, backdropTag)
             } else {
-                apiClient.getImageUrl(serverUrl, movie.id, movie.imageTags?.get("Primary"), maxWidth = 1200)
+                apiClient.getImageUrl(serverUrl, movie.id, movie.imageTags?.get("Primary"), maxWidth = 720, quality = 70)
             }
 
             Box(modifier = Modifier.fillMaxSize()) {
@@ -1416,7 +1487,7 @@ private fun FloatingPeekCarousel(
             val backdropUrl = if (!backdropTag.isNullOrEmpty()) {
                 apiClient.getBackdropUrl(serverUrl, movie.seriesId ?: movie.id, backdropTag)
             } else {
-                apiClient.getImageUrl(serverUrl, movie.id, movie.imageTags?.get("Primary"), maxWidth = 1200)
+                apiClient.getImageUrl(serverUrl, movie.id, movie.imageTags?.get("Primary"), maxWidth = 720, quality = 70)
             }
 
             Card(
@@ -1647,7 +1718,7 @@ private fun BannerPrimeCarousel(
                 val backdropUrl = if (!backdropTag.isNullOrEmpty()) {
                     apiClient.getBackdropUrl(serverUrl, movie.seriesId ?: movie.id, backdropTag)
                 } else {
-                    apiClient.getImageUrl(serverUrl, movie.id, movie.imageTags?.get("Primary"), maxWidth = 1200)
+                    apiClient.getImageUrl(serverUrl, movie.id, movie.imageTags?.get("Primary"), maxWidth = 720, quality = 70)
                 }
 
                 Card(
@@ -1834,9 +1905,9 @@ private fun PosterBackdropCarousel(
             val backdropUrl = if (!backdropTag.isNullOrEmpty()) {
                 apiClient.getBackdropUrl(serverUrl, movie.seriesId ?: movie.id, backdropTag)
             } else {
-                apiClient.getImageUrl(serverUrl, movie.id, movie.imageTags?.get("Primary"), maxWidth = 1200)
+                apiClient.getImageUrl(serverUrl, movie.id, movie.imageTags?.get("Primary"), maxWidth = 720, quality = 70)
             }
-            val posterUrl = apiClient.getImageUrl(serverUrl, movie.id, movie.imageTags?.get("Primary"), maxWidth = 500)
+            val posterUrl = apiClient.getImageUrl(serverUrl, movie.id, movie.imageTags?.get("Primary"), maxWidth = 260)
 
             Box(modifier = Modifier.fillMaxSize()) {
                 // Fondo panorámico con oscurecimiento ambiental
@@ -2071,7 +2142,7 @@ private fun Coverflow3DCarousel(
             val backdropUrl = if (!backdropTag.isNullOrEmpty()) {
                 apiClient.getBackdropUrl(serverUrl, movie.seriesId ?: movie.id, backdropTag)
             } else {
-                apiClient.getImageUrl(serverUrl, movie.id, movie.imageTags?.get("Primary"), maxWidth = 1200)
+                apiClient.getImageUrl(serverUrl, movie.id, movie.imageTags?.get("Primary"), maxWidth = 720, quality = 70)
             }
 
             Card(

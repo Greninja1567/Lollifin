@@ -2,6 +2,7 @@ package com.lollifin.app.ui.common
 
 import android.view.KeyEvent as NativeKeyEvent
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -49,6 +50,7 @@ fun Modifier.tvFocusBorder(
     }
     val animatedScale by animateFloatAsState(
         targetValue = if (isFocused) scaleOnFocus else 1.0f,
+        animationSpec = tween(durationMillis = 100),
         label = "tvFocusBorderScale"
     )
 
@@ -89,6 +91,7 @@ fun Modifier.tvFocusable(
     val borderColor = focusedBorderColor ?: extendedColors.focusBorderColor
     val animatedScale by animateFloatAsState(
         targetValue = if (isFocused) scaleOnFocus else 1.0f,
+        animationSpec = tween(durationMillis = 100),
         label = "tvFocusScale"
     )
 

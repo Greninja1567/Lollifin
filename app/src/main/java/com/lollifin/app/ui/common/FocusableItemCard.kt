@@ -2,6 +2,7 @@ package com.lollifin.app.ui.common
 
 import android.view.KeyEvent as NativeKeyEvent
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -22,12 +23,12 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
@@ -35,6 +36,7 @@ import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.onKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -44,6 +46,7 @@ import androidx.compose.ui.zIndex
 import coil.compose.AsyncImage
 import com.lollifin.app.data.model.JellyfinItem
 import com.lollifin.app.theme.LocalLollifinColors
+import com.lollifin.app.util.rememberFastImageRequest
 
 enum class CardOrientation {
     POSTER, // 2:3 (Películas / Series)
@@ -62,17 +65,19 @@ fun FocusableItemCard(
 ) {
     val interactionSource = remember { MutableInteractionSource() }
     val isFocused by interactionSource.collectIsFocusedAsState()
-    val scale by animateFloatAsState(targetValue = if (isFocused) 1.05f else 1.0f, label = "cardScale")
+    val scale by animateFloatAsState(
+        targetValue = if (isFocused) 1.05f else 1.0f,
+        animationSpec = tween(durationMillis = 100),
+        label = "cardScale"
+    )
     val extendedColors = LocalLollifinColors.current
-
-    LaunchedEffect(isFocused) {
-        if (isFocused) {
-            onFocused()
-        }
-    }
 
     val aspectRatio = if (orientation == CardOrientation.POSTER) 2f / 3f else 16f / 9f
     val cornerRadius = 10.dp
+    val density = LocalDensity.current
+    val reqWidthPx = with(density) { cardWidth.roundToPx().coerceAtLeast(160) }
+    val reqHeightPx = (reqWidthPx / aspectRatio).toInt().coerceAtLeast(120)
+    val imageRequest = rememberFastImageRequest(imageUrl, reqWidthPx, reqHeightPx)
 
     Column(
         modifier = modifier
@@ -81,6 +86,9 @@ fun FocusableItemCard(
             .graphicsLayer {
                 scaleX = scale
                 scaleY = scale
+            }
+            .onFocusChanged { focusState ->
+                if (focusState.isFocused) onFocused()
             }
             .onKeyEvent { keyEvent ->
                 if (keyEvent.type == KeyEventType.KeyDown &&
@@ -114,7 +122,7 @@ fun FocusableItemCard(
                 )
         ) {
             AsyncImage(
-                model = imageUrl,
+                model = imageRequest,
                 contentDescription = item.name,
                 contentScale = ContentScale.Crop,
                 modifier = Modifier.fillMaxSize()
