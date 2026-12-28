@@ -392,12 +392,17 @@ fun HomeScreen(
                     delay(900L)
                     val freshResume = async { apiClient.getResumeItems(serverUrl, token, userId) }
                     val freshNextUp = async { apiClient.getNextUp(serverUrl, token, userId) }
+                    val freshLive = async { apiClient.getLiveTvChannelsWithAiringPrograms(serverUrl, token, userId) }
                     freshResume.await().onSuccess { resumeItems = it }
                     freshNextUp.await().onSuccess { nextUpItems = it }
-                    homeSessionCache[cacheKey] = (homeSessionCache[cacheKey] ?: HomeSessionCacheEntry()).copy(
+                    freshLive.await().onSuccess { liveTvChannels = it }
+                    val updatedWarm = (homeSessionCache[cacheKey] ?: HomeSessionCacheEntry()).copy(
                         resumeItems = resumeItems,
-                        nextUpItems = nextUpItems
+                        nextUpItems = nextUpItems,
+                        liveTvChannels = liveTvChannels
                     )
+                    homeSessionCache[cacheKey] = updatedWarm
+                    AppDiskCache.write("home|$cacheKey", updatedWarm)
                 }
             }
         }

@@ -33,6 +33,8 @@ class PlaybackManager(
     private val scope = CoroutineScope(Dispatchers.IO + Job())
     private var progressReportingJob: Job? = null
     private var errorMonitoringJob: Job? = null
+    private var activeLiveStreamId: String? = null
+    private var activeLivePlaySessionId: String? = null
 
     var isUsingDirectPath: Boolean = false
         private set
@@ -116,40 +118,46 @@ class PlaybackManager(
             // Evitar ida y vuelta extra de red en reproducción directa si el item ya trae sus MediaSources
             val needsPlaybackInfo = isChannel || mode == StreamMode.HLS_TRANSCODE || item.mediaSources.isNullOrEmpty()
             val pbInfo = if (needsPlaybackInfo && !userId.isNullOrEmpty()) {
-                apiClient.getPlaybackInfo(serverUrl, token, userId, item.id).getOrNull()
+                if (isChannel) {
+                    apiClient.openLivePlaybackInfo(serverUrl, token, userId, item.id, playSessionId).getOrNull()
+                } else {
+                    apiClient.getPlaybackInfo(serverUrl, token, userId, item.id).getOrNull()
+                }
             } else null
             val mediaSource = pbInfo?.mediaSources?.firstOrNull() ?: item.mediaSources?.firstOrNull()
             val directPath = mediaSource?.path
 
             if (isChannel) {
-                // TV en Vivo: SIEMPRE usar HLS (live.m3u8 o transcodingUrl) para funcionar dentro y fuera de casa
+                activeLiveStreamId = mediaSource?.liveStreamId
+                activeLivePlaySessionId = pbInfo?.playSessionId ?: playSessionId
+
+                // Priorizar DirectStreamUrl (sin transcodificación pesada) o TranscodingUrl HLS de segmentos de 1s
                 val serverLiveUrl = when {
-                    !mediaSource?.transcodingUrl.isNullOrEmpty() -> {
-                        val tUrl = mediaSource!!.transcodingUrl!!
-                        val full = if (tUrl.startsWith("http://", true) || tUrl.startsWith("https://", true)) tUrl else "${serverUrl.trimEnd('/')}$tUrl"
-                        appendAuth(full, token)
-                    }
                     !mediaSource?.directStreamUrl.isNullOrEmpty() -> {
                         val dUrl = mediaSource!!.directStreamUrl!!
                         val full = if (dUrl.startsWith("http://", true) || dUrl.startsWith("https://", true)) dUrl else "${serverUrl.trimEnd('/')}$dUrl"
                         appendAuth(full, token)
                     }
+                    !mediaSource?.transcodingUrl.isNullOrEmpty() -> {
+                        val tUrl = mediaSource!!.transcodingUrl!!
+                        val full = if (tUrl.startsWith("http://", true) || tUrl.startsWith("https://", true)) tUrl else "${serverUrl.trimEnd('/')}$tUrl"
+                        appendAuth(full, token)
+                    }
                     else -> {
-                        apiClient.getLiveTvStreamUrl(serverUrl, item.id, mediaSource?.id, token)
+                        apiClient.getLiveTvStreamUrl(
+                            serverUrl = serverUrl,
+                            channelId = item.id,
+                            mediaSourceId = mediaSource?.id,
+                            token = token,
+                            liveStreamId = activeLiveStreamId,
+                            playSessionId = activeLivePlaySessionId
+                        )
                     }
                 }
 
-                val isDirectPathHttp = !directPath.isNullOrEmpty() && (directPath.startsWith("http://", true) || directPath.startsWith("https://", true))
-                val isDirectPathLocal = NetworkUtils.isLocalOrPrivateAddress(directPath)
-
-                // Si estamos en red local y hay path directo no local, se puede usar; de lo contrario siempre el servidor
-                streamUrl = if (!isServerRemote && isDirectPathHttp && !isDirectPathLocal) {
-                    usedDirect = true
-                    directPath!!
-                } else {
-                    serverLiveUrl
-                }
-                mimeType = MimeTypes.APPLICATION_M3U8
+                streamUrl = serverLiveUrl
+                mimeType = if (streamUrl.contains(".m3u8", ignoreCase = true)) MimeTypes.APPLICATION_M3U8 else null
+                usedDirect = false
             } else if (mode == StreamMode.HLS_TRANSCODE) {
                 // Modo HLS Transcodificado: Jellyfin empaqueta y transcodifica (H.264 / AAC) en pequeños paquetes HLS
                 // Bypasea limitaciones de subida, proxies inversos (Cloudflare) y códecs incompatibles (10-bit HEVC, anime)
@@ -214,7 +222,8 @@ class PlaybackManager(
                     preferredSubtitleLanguage = subtitleLanguage,
                     isSubtitleDisabled = isSubtitleDisabled,
                     mimeType = mimeType,
-                    authToken = token
+                    authToken = token,
+                    isLiveStream = isChannel
                 )
             }
             startProgressReporting()
@@ -282,6 +291,11 @@ class PlaybackManager(
                 isPaused = true
             )
             apiClient.reportPlaybackStopped(serverUrl, token, request)
+            if (activeLiveStreamId != null || activeLivePlaySessionId != null) {
+                apiClient.closeLiveStream(serverUrl, token, activeLiveStreamId, activeLivePlaySessionId)
+                activeLiveStreamId = null
+                activeLivePlaySessionId = null
+            }
         }
 
         if (releasePlayer) {

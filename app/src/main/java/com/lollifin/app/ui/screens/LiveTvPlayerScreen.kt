@@ -240,7 +240,10 @@ fun LiveTvPlayerScreen(
     var isDrawerOpen by remember { mutableStateOf(false) }
 
     val focusRequester = remember { FocusRequester() }
-    val playSessionId = remember { UUID.randomUUID().toString() }
+    var activePlaySessionId by remember { mutableStateOf(UUID.randomUUID().toString()) }
+    var activeLiveStreamId by remember { mutableStateOf<String?>(null) }
+    var activeMediaSourceId by remember { mutableStateOf<String?>(null) }
+    var activePlayingChannelId by remember { mutableStateOf<String?>(null) }
 
     val currentChannel = channels.getOrNull(currentChannelIndex)
 
@@ -265,19 +268,22 @@ fun LiveTvPlayerScreen(
         }
     }
 
-    // Cargar canales de TV en Vivo (con inicio instantáneo desde caché + sincronización en segundo plano)
+    // Cargar canales de TV en Vivo y mantener EPG/canales actualizados cada minuto
     LaunchedEffect(Unit) {
-        val result = apiClient.getLiveTvChannels(serverUrl, token, userId)
-        val loadedChannels = result.getOrNull()
-        if (!loadedChannels.isNullOrEmpty()) {
-            val activeChannelId = channels.getOrNull(currentChannelIndex)?.id ?: initialChannel?.id
-            channels = loadedChannels
-            val resolvedIdx = if (activeChannelId != null) {
-                loadedChannels.indexOfFirst { it.id == activeChannelId }.coerceAtLeast(0)
-            } else 0
-            currentChannelIndex = resolvedIdx
+        while (isActive) {
+            val result = apiClient.getLiveTvChannels(serverUrl, token, userId)
+            val loadedChannels = result.getOrNull()
+            if (!loadedChannels.isNullOrEmpty()) {
+                val activeChannelId = channels.getOrNull(currentChannelIndex)?.id ?: initialChannel?.id
+                channels = loadedChannels
+                val resolvedIdx = if (activeChannelId != null) {
+                    loadedChannels.indexOfFirst { it.id == activeChannelId }.coerceAtLeast(0)
+                } else 0
+                currentChannelIndex = resolvedIdx
+            }
+            isLoadingChannels = false
+            delay(60_000L)
         }
-        isLoadingChannels = false
     }
 
     // Cambiar de canal con zapping circular
@@ -289,74 +295,141 @@ fun LiveTvPlayerScreen(
         areControlsVisible = true
     }
 
-    // Resolver la URL de streaming del canal (compatible tanto dentro como fuera de la red local)
-    suspend fun resolveChannelUrl(ch: JellyfinItem): String {
+    data class LiveChannelTuning(
+        val streamUrl: String,
+        val liveStreamId: String?,
+        val playSessionId: String,
+        val mediaSourceId: String?
+    )
+
+    // Resolver la URL oficial administrada por Jellyfin (DirectStream / Transcoding / LiveStreamId)
+    suspend fun resolveChannelUrl(ch: JellyfinItem, nextSessionId: String): LiveChannelTuning {
         val isServerRemote = !NetworkUtils.isLocalOrPrivateAddress(serverUrl)
-        val pbInfo = apiClient.getPlaybackInfo(serverUrl, token, userId, ch.id).getOrNull()
+        val pbInfo = kotlinx.coroutines.withTimeoutOrNull(2500L) {
+            apiClient.openLivePlaybackInfo(serverUrl, token, userId, ch.id, nextSessionId).getOrNull()
+        }
         val mediaSource = pbInfo?.mediaSources?.firstOrNull() ?: ch.mediaSources?.firstOrNull()
+        val liveStreamId = mediaSource?.liveStreamId
+        val resolvedSessionId = pbInfo?.playSessionId?.takeIf { it.isNotBlank() } ?: nextSessionId
 
         fun appendAuthToLiveUrl(url: String): String {
             val sep = if (url.contains("?")) "&" else "?"
             var res = url
             if (!res.contains("api_key=")) res += "${sep}api_key=$token"
             if (!res.contains("X-Emby-Token=")) res += "&X-Emby-Token=$token"
+            if (!liveStreamId.isNullOrBlank() && !res.contains("LiveStreamId=", ignoreCase = true)) {
+                res += "&LiveStreamId=$liveStreamId"
+            }
+            if (!res.contains("PlaySessionId=", ignoreCase = true)) {
+                res += "&PlaySessionId=$resolvedSessionId"
+            }
             return res
         }
 
-        // 1. URL oficial HLS servida a través de Jellyfin
+        // Priorizar DirectStreamUrl (sin transcodificación pesada) o TranscodingUrl HLS con segmentos de 1s
+        val directPath = mediaSource?.path
+        val isDirectHttp = !directPath.isNullOrEmpty() && (directPath.startsWith("http://", true) || directPath.startsWith("https://", true))
+        val isDirectLocal = NetworkUtils.isLocalOrPrivateAddress(directPath)
+
         val serverLiveUrl = when {
-            !mediaSource?.transcodingUrl.isNullOrEmpty() -> {
-                val tUrl = mediaSource!!.transcodingUrl!!
-                val full = if (tUrl.startsWith("http://", true) || tUrl.startsWith("https://", true)) tUrl else "${serverUrl.trimEnd('/')}$tUrl"
-                appendAuthToLiveUrl(full)
-            }
             !mediaSource?.directStreamUrl.isNullOrEmpty() -> {
                 val dUrl = mediaSource!!.directStreamUrl!!
                 val full = if (dUrl.startsWith("http://", true) || dUrl.startsWith("https://", true)) dUrl else "${serverUrl.trimEnd('/')}$dUrl"
                 appendAuthToLiveUrl(full)
             }
+            !mediaSource?.transcodingUrl.isNullOrEmpty() -> {
+                val tUrl = mediaSource!!.transcodingUrl!!
+                val full = if (tUrl.startsWith("http://", true) || tUrl.startsWith("https://", true)) tUrl else "${serverUrl.trimEnd('/')}$tUrl"
+                appendAuthToLiveUrl(full)
+            }
+            !isServerRemote && isDirectHttp && !isDirectLocal -> directPath!!
             else -> {
-                apiClient.getLiveTvStreamUrl(serverUrl, ch.id, mediaSource?.id, token)
+                apiClient.getLiveTvStreamUrl(
+                    serverUrl = serverUrl,
+                    channelId = ch.id,
+                    mediaSourceId = mediaSource?.id,
+                    token = token,
+                    liveStreamId = liveStreamId,
+                    playSessionId = resolvedSessionId
+                )
             }
         }
 
-        // 2. Comprobar si hay path directo de IPTV (.m3u8)
-        val directPath = mediaSource?.path
-        val isDirectHttp = !directPath.isNullOrEmpty() && (directPath.startsWith("http://", true) || directPath.startsWith("https://", true))
-        val isDirectLocal = NetworkUtils.isLocalOrPrivateAddress(directPath)
-
-        // Si estamos fuera de casa (isServerRemote), NUNCA usar directPath si apunta a IP privada local (192.168.x.x)
-        // y preferir siempre el servidor para evitar bloqueos por IP externa del proveedor IPTV
-        return if (isServerRemote) {
-            serverLiveUrl
-        } else {
-            if (isDirectHttp && !isDirectLocal) directPath!! else serverLiveUrl
-        }
+        return LiveChannelTuning(
+            streamUrl = serverLiveUrl,
+            liveStreamId = liveStreamId,
+            playSessionId = resolvedSessionId,
+            mediaSourceId = mediaSource?.id
+        )
     }
 
-    // Iniciar reproducción del canal activo
-    LaunchedEffect(currentChannel?.id) {
-        val ch = currentChannel ?: return@LaunchedEffect
-        val streamUrl = resolveChannelUrl(ch)
+    // Cierra sesión viva anterior sin bloquear, detiene el reproductor al instante y sintoniza en el borde EN VIVO
+    suspend fun tuneAndPrepareChannel(ch: JellyfinItem) {
+        // 1. Detener canal anterior al instante para que nunca siga sonando/reproduciendo mientras sintoniza el nuevo
+        playerBackend.stopImmediate()
+        areControlsVisible = true
+
+        val prevChannelId = activePlayingChannelId
+        val prevStreamId = activeLiveStreamId
+        val prevSessionId = activePlaySessionId
+        val prevSourceId = activeMediaSourceId
+        if (prevChannelId != null) {
+            kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
+                apiClient.reportPlaybackStopped(
+                    serverUrl,
+                    token,
+                    PlaybackProgressRequest(
+                        itemId = prevChannelId,
+                        playSessionId = prevSessionId,
+                        mediaSourceId = prevSourceId,
+                        positionTicks = 0L,
+                        isPaused = true
+                    )
+                )
+            }
+            if (!prevStreamId.isNullOrBlank()) {
+                apiClient.closeLiveStream(serverUrl, token, prevStreamId, prevSessionId)
+            } else {
+                kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
+                    apiClient.closeLiveStream(serverUrl, token, null, prevSessionId)
+                }
+            }
+        }
+
+        val freshSessionId = UUID.randomUUID().toString()
+        val tuning = resolveChannelUrl(ch, freshSessionId)
+        activeLiveStreamId = tuning.liveStreamId
+        activePlaySessionId = tuning.playSessionId
+        activeMediaSourceId = tuning.mediaSourceId
+        activePlayingChannelId = ch.id
 
         playerBackend.prepare(
-            streamUrl = streamUrl,
+            streamUrl = tuning.streamUrl,
             startPositionMs = 0L,
-            mimeType = MimeTypes.APPLICATION_M3U8,
-            authToken = token
+            mimeType = if (tuning.streamUrl.contains(".m3u8", ignoreCase = true)) MimeTypes.APPLICATION_M3U8 else null,
+            authToken = token,
+            isLiveStream = true
         )
-        areControlsVisible = true
+    }
+
+    // Iniciar reproducción del canal activo cerrando cualquier flujo previo en Jellyfin
+    LaunchedEffect(currentChannel?.id) {
+        val ch = currentChannel ?: return@LaunchedEffect
+        tuneAndPrepareChannel(ch)
     }
 
     // Reporte de reproducción periódico
-    LaunchedEffect(currentChannel?.id) {
+    LaunchedEffect(currentChannel?.id, activePlaySessionId) {
         val ch = currentChannel ?: return@LaunchedEffect
+        val currentSession = activePlaySessionId
+        val currentMediaSource = activeMediaSourceId
         while (isActive) {
             delay(12_000)
             val state = playerBackend.state.value
             val request = PlaybackProgressRequest(
                 itemId = ch.id,
-                playSessionId = playSessionId,
+                playSessionId = currentSession,
+                mediaSourceId = currentMediaSource,
                 positionTicks = state.currentPositionMs * 10_000L,
                 isPaused = !state.isPlaying
             )
@@ -364,22 +437,29 @@ fun LiveTvPlayerScreen(
         }
     }
 
-    // Liberar reproductor al salir
+    // Liberar reproductor y cerrar flujo/sintonizador vivo en Jellyfin al salir
     DisposableEffect(Unit) {
         onDispose {
-            coroutineScope.launch {
-                val ch = channels.getOrNull(currentChannelIndex)
-                if (ch != null) {
+            val closingChannelId = activePlayingChannelId ?: channels.getOrNull(currentChannelIndex)?.id
+            val closingStreamId = activeLiveStreamId
+            val closingSessionId = activePlaySessionId
+            val closingMediaSourceId = activeMediaSourceId
+            val posTicks = playerBackend.state.value.currentPositionMs * 10_000L
+            playerBackend.release()
+
+            kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
+                if (closingChannelId != null) {
                     val request = PlaybackProgressRequest(
-                        itemId = ch.id,
-                        playSessionId = playSessionId,
-                        positionTicks = playerBackend.state.value.currentPositionMs * 10_000L,
+                        itemId = closingChannelId,
+                        playSessionId = closingSessionId,
+                        mediaSourceId = closingMediaSourceId,
+                        positionTicks = posTicks,
                         isPaused = true
                     )
                     apiClient.reportPlaybackStopped(serverUrl, token, request)
                 }
+                apiClient.closeLiveStream(serverUrl, token, closingStreamId, closingSessionId)
             }
-            playerBackend.release()
         }
     }
 
@@ -1027,13 +1107,7 @@ fun LiveTvPlayerScreen(
                                 val ch = currentChannel
                                 if (ch != null) {
                                     coroutineScope.launch {
-                                        val streamUrl = resolveChannelUrl(ch)
-                                        playerBackend.prepare(
-                                            streamUrl = streamUrl,
-                                            startPositionMs = 0L,
-                                            mimeType = MimeTypes.APPLICATION_M3U8,
-                                            authToken = token
-                                        )
+                                        tuneAndPrepareChannel(ch)
                                     }
                                 }
                             },

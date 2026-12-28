@@ -174,7 +174,7 @@ fun LibraryScreen(
     }
 
     LaunchedEffect(cacheKey) {
-        if (initialCached == null) {
+        if (initialCached == null && !isLiveTv) {
             AppDiskCache.read<LibraryCacheEntry>("lib|$cacheKey")?.let { diskEntry ->
                 if (diskEntry.items.isNotEmpty() && itemsList.isEmpty()) {
                     librarySessionCache[cacheKey] = diskEntry
@@ -189,16 +189,17 @@ fun LibraryScreen(
             isLoading = true
         }
         if (isLiveTv) {
-            val channelsResult = apiClient.getLiveTvChannels(serverUrl, token, userId)
-            val loaded = channelsResult.getOrNull()
-            if (loaded != null) {
-                itemsList = loaded
-                totalCountHint = loaded.size
-                val entry = LibraryCacheEntry(loaded, loaded.size)
-                librarySessionCache[cacheKey] = entry
-                AppDiskCache.write("lib|$cacheKey", entry)
+            while (true) {
+                val channelsResult = apiClient.getLiveTvChannels(serverUrl, token, userId)
+                val loaded = channelsResult.getOrNull()
+                if (loaded != null) {
+                    itemsList = loaded
+                    totalCountHint = loaded.size
+                    librarySessionCache[cacheKey] = LibraryCacheEntry(loaded, loaded.size)
+                }
+                isLoading = false
+                kotlinx.coroutines.delay(60_000L)
             }
-            isLoading = false
         } else {
             val includeType = when {
                 isSeriesLibrary -> "Series"
@@ -941,6 +942,17 @@ private fun LiveTvChannelCard(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
+
+            channel.currentProgram?.name?.takeIf { it.isNotBlank() }?.let { programName ->
+                Spacer(modifier = Modifier.height(2.dp))
+                Text(
+                    text = programName,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = Color.White.copy(alpha = 0.72f),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
 
             Spacer(modifier = Modifier.height(10.dp))
 
