@@ -28,7 +28,14 @@ import io.ktor.http.isSuccess
 import io.ktor.serialization.kotlinx.json.json
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.addJsonObject
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+import kotlinx.serialization.json.putJsonArray
+import kotlinx.serialization.json.putJsonObject
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 
@@ -730,7 +737,7 @@ class JellyfinApiClient {
                 applyAuthHeaders(token)
                 parameter("UserId", userId)
                 parameter("EnableUserData", false)
-                parameter("AddCurrentProgram", false)
+                parameter("AddCurrentProgram", true)
                 parameter("EnableImageTypes", "Primary")
                 parameter("Fields", "PrimaryImageAspectRatio")
             }
@@ -748,7 +755,7 @@ class JellyfinApiClient {
         serverUrl: String,
         token: String,
         userId: String,
-        limit: Int = 50
+        limit: Int = 150
     ): Result<List<JellyfinItem>> {
         return runCatching {
             val url = "${serverUrl.trimEnd('/')}/LiveTv/Programs"
@@ -1000,12 +1007,119 @@ class JellyfinApiClient {
         serverUrl: String,
         channelId: String,
         mediaSourceId: String? = null,
-        token: String
+        token: String,
+        liveStreamId: String? = null,
+        playSessionId: String? = null
     ): String {
         val base = "${serverUrl.trimEnd('/')}/Videos/$channelId/live.m3u8"
-        val query = StringBuilder("api_key=$token&X-Emby-Token=$token")
+        val query = StringBuilder("api_key=$token&X-Emby-Token=$token&SegmentContainer=ts&MinSegments=1&BreakOnNonKeyFrames=True&_t=${System.currentTimeMillis()}")
         if (!mediaSourceId.isNullOrEmpty()) query.append("&mediaSourceId=$mediaSourceId")
+        if (!liveStreamId.isNullOrEmpty()) query.append("&LiveStreamId=$liveStreamId")
+        if (!playSessionId.isNullOrEmpty()) query.append("&PlaySessionId=$playSessionId")
         return "$base?$query"
+    }
+
+    /**
+     * Solicita a Jellyfin abrir una sesión fresca de TV en Vivo (AutoOpenLiveStream = true)
+     * con DeviceProfile compatible, igual que los clientes oficiales de Jellyfin.
+     */
+    suspend fun openLivePlaybackInfo(
+        serverUrl: String,
+        token: String,
+        userId: String,
+        channelId: String,
+        playSessionId: String
+    ): Result<com.lollifin.app.data.model.PlaybackInfoResponse> {
+        return runCatching {
+            val url = "${serverUrl.trimEnd('/')}/Items/$channelId/PlaybackInfo"
+            val bodyJson = buildJsonObject {
+                put("UserId", userId)
+                put("MaxStreamingBitrate", 25_000_000L)
+                put("StartTimeTicks", 0L)
+                put("IsPlayback", true)
+                put("AutoOpenLiveStream", true)
+                put("EnableDirectPlay", true)
+                put("EnableDirectStream", true)
+                put("EnableTranscoding", true)
+                put("AllowVideoStreamCopy", true)
+                put("AllowAudioStreamCopy", true)
+                put("PlaySessionId", playSessionId)
+                putJsonObject("DeviceProfile") {
+                    put("MaxStreamingBitrate", 25_000_000L)
+                    putJsonArray("DirectPlayProfiles") {
+                        addJsonObject {
+                            put("Container", "ts,mpegts,mp4,m4s,mkv,webm,hls,m3u8,avi,asf,mov")
+                            put("Type", "Video")
+                        }
+                    }
+                    putJsonArray("TranscodingProfiles") {
+                        addJsonObject {
+                            put("Container", "ts")
+                            put("Type", "Video")
+                            put("VideoCodec", "h264,hevc")
+                            put("AudioCodec", "aac,mp3,ac3,eac3")
+                            put("Context", "Streaming")
+                            put("Protocol", "hls")
+                            put("MaxAudioChannels", "6")
+                            put("MinSegments", 1)
+                            put("SegmentLength", 1)
+                            put("BreakOnNonKeyFrames", true)
+                        }
+                    }
+                }
+            }
+            val response: HttpResponse = client.post(url) {
+                applyAuthHeaders(token)
+                parameter("UserId", userId)
+                contentType(ContentType.Application.Json)
+                setBody(bodyJson)
+            }
+            if (response.status.isSuccess()) {
+                response.body<com.lollifin.app.data.model.PlaybackInfoResponse>()
+            } else {
+                getPlaybackInfo(serverUrl, token, userId, channelId).getOrDefault(
+                    com.lollifin.app.data.model.PlaybackInfoResponse()
+                )
+            }
+        }
+    }
+
+    /**
+     * Cierra el sintonizador / flujo IPTV abierto en Jellyfin y detiene transcodificación activa
+     * al cambiar de canal o salir de TV en Vivo para evitar flujos atascados o ciclados.
+     */
+    suspend fun closeLiveStream(
+        serverUrl: String,
+        token: String,
+        liveStreamId: String?,
+        playSessionId: String?
+    ) {
+        if (liveStreamId.isNullOrBlank() && playSessionId.isNullOrBlank()) return
+        withTimeoutOrNull(450L) {
+            coroutineScope {
+                if (!liveStreamId.isNullOrBlank()) {
+                    launch {
+                        runCatching {
+                            client.post("${serverUrl.trimEnd('/')}/LiveStreams/Close") {
+                                applyAuthHeaders(token)
+                                parameter("LiveStreamId", liveStreamId)
+                            }
+                        }
+                    }
+                }
+                if (!playSessionId.isNullOrBlank()) {
+                    launch {
+                        runCatching {
+                            client.delete("${serverUrl.trimEnd('/')}/Videos/ActiveEncodings") {
+                                applyAuthHeaders(token)
+                                parameter("DeviceId", deviceId)
+                                parameter("PlaySessionId", playSessionId)
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     suspend fun getPlaybackInfo(

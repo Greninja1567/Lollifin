@@ -61,7 +61,7 @@ data class PlayerPlaybackState(
 
 interface PlayerBackend {
     val state: StateFlow<PlayerPlaybackState>
-    fun setAuthToken(token: String?)
+    fun setAuthToken(token: String?, isLiveStream: Boolean = false)
     fun prepare(
         streamUrl: String,
         startPositionMs: Long = 0L,
@@ -71,7 +71,8 @@ interface PlayerBackend {
         preferredSubtitleLanguage: String? = null,
         isSubtitleDisabled: Boolean = false,
         mimeType: String? = null,
-        authToken: String? = null
+        authToken: String? = null,
+        isLiveStream: Boolean = false
     )
     fun play()
     fun pause()
@@ -85,6 +86,7 @@ interface PlayerBackend {
         enablePassthrough: Boolean
     )
     fun clearError()
+    fun stopImmediate()
     fun resetForNewPlayback(startPositionMs: Long = 0L)
     fun release()
 }
@@ -106,20 +108,24 @@ class Media3PlayerBackend(context: Context) : PlayerBackend {
         .setBufferDurationsMs(
             12_000, // minBufferMs
             40_000, // maxBufferMs
-            750,    // bufferForPlaybackMs: arranque rápido (<1s)
-            1_800   // bufferForPlaybackAfterRebufferMs
+            500,    // bufferForPlaybackMs: zapping y arranque casi instantáneo
+            1_400   // bufferForPlaybackAfterRebufferMs
         )
         .setPrioritizeTimeOverSizeThresholds(true)
         .build()
 
-    override fun setAuthToken(token: String?) {
+    override fun setAuthToken(token: String?, isLiveStream: Boolean) {
         httpHeaders.clear()
         if (!token.isNullOrEmpty()) {
-            val authVal = "MediaBrowser Client=\"Lollifin\", Device=\"Android\", DeviceId=\"lollifin-android-client\", Version=\"1.0.0\", Token=\"$token\""
+            val authVal = "MediaBrowser Client=\"Lollifin\", Device=\"Android\", DeviceId=\"lollifin-android-client\", Version=\"3.2.0\", Token=\"$token\""
             httpHeaders["Authorization"] = authVal
             httpHeaders["X-Emby-Authorization"] = authVal
             httpHeaders["X-Emby-Token"] = token
             httpHeaders["X-MediaBrowser-Token"] = token
+        }
+        if (isLiveStream) {
+            httpHeaders["Cache-Control"] = "no-cache, no-store, must-revalidate"
+            httpHeaders["Pragma"] = "no-cache"
         }
         httpDataSourceFactory.setDefaultRequestProperties(httpHeaders)
     }
@@ -158,6 +164,8 @@ class Media3PlayerBackend(context: Context) : PlayerBackend {
     private var targetSubtitleLanguage: String? = null
     private var isSubtitleDisabledExplicitly: Boolean = false
     private var hasAppliedInitialTracks: Boolean = false
+    private var isCurrentMediaLive: Boolean = false
+    private var liveResyncAttempts: Int = 0
 
     private val mainHandler = Handler(exoPlayer.applicationLooper)
     private var isPositionPollingActive = false
@@ -199,6 +207,19 @@ class Media3PlayerBackend(context: Context) : PlayerBackend {
             }
 
             override fun onPlaybackStateChanged(playbackState: Int) {
+                if (playbackState == Player.STATE_READY) {
+                    liveResyncAttempts = 0
+                } else if (
+                    playbackState == Player.STATE_ENDED &&
+                    isCurrentMediaLive &&
+                    exoPlayer.playWhenReady &&
+                    liveResyncAttempts < 2
+                ) {
+                    liveResyncAttempts++
+                    exoPlayer.seekToDefaultPosition()
+                    exoPlayer.prepare()
+                    return
+                }
                 updateState()
                 if (exoPlayer.isPlaying || playbackState == Player.STATE_BUFFERING) {
                     startPositionPolling()
@@ -229,6 +250,18 @@ class Media3PlayerBackend(context: Context) : PlayerBackend {
             }
 
             override fun onPlayerError(error: androidx.media3.common.PlaybackException) {
+                if (
+                    isCurrentMediaLive &&
+                    error.errorCode == androidx.media3.common.PlaybackException.ERROR_CODE_BEHIND_LIVE_WINDOW &&
+                    liveResyncAttempts < 3
+                ) {
+                    liveResyncAttempts++
+                    exoPlayer.seekToDefaultPosition()
+                    exoPlayer.prepare()
+                    exoPlayer.playWhenReady = true
+                    return
+                }
+
                 var httpCode: Int? = null
                 var currentCause: Throwable? = error.cause
                 while (currentCause != null) {
@@ -284,10 +317,13 @@ class Media3PlayerBackend(context: Context) : PlayerBackend {
         preferredSubtitleLanguage: String?,
         isSubtitleDisabled: Boolean,
         mimeType: String?,
-        authToken: String?
+        authToken: String?,
+        isLiveStream: Boolean
     ) {
-        if (!authToken.isNullOrEmpty()) {
-            setAuthToken(authToken)
+        isCurrentMediaLive = isLiveStream
+        liveResyncAttempts = 0
+        if (!authToken.isNullOrEmpty() || isLiveStream) {
+            setAuthToken(authToken, isLiveStream = isLiveStream)
         }
         targetAudioIndex = preferredAudioIndex
         targetAudioLanguage = preferredAudioLanguage
@@ -295,7 +331,8 @@ class Media3PlayerBackend(context: Context) : PlayerBackend {
         targetSubtitleLanguage = preferredSubtitleLanguage
         isSubtitleDisabledExplicitly = isSubtitleDisabled
         hasAppliedInitialTracks = false
-        resetForNewPlayback(startPositionMs)
+        val effectiveStartMs = if (isLiveStream) C.TIME_UNSET else startPositionMs
+        resetForNewPlayback(if (effectiveStartMs == C.TIME_UNSET) 0L else effectiveStartMs)
 
         // Configuración inicial de selección de pistas
         var paramsBuilder = exoPlayer.trackSelectionParameters.buildUpon()
@@ -321,8 +358,22 @@ class Media3PlayerBackend(context: Context) : PlayerBackend {
         if (resolvedMimeType != null) {
             mediaItemBuilder.setMimeType(resolvedMimeType)
         }
+        if (isLiveStream) {
+            mediaItemBuilder.setLiveConfiguration(
+                MediaItem.LiveConfiguration.Builder()
+                    .setTargetOffsetMs(2_500L)
+                    .setMinOffsetMs(1_000L)
+                    .setMaxOffsetMs(8_000L)
+                    .build()
+            )
+        }
         val mediaItem = mediaItemBuilder.build()
-        exoPlayer.setMediaItem(mediaItem, startPositionMs)
+        if (isLiveStream) {
+            // C.TIME_UNSET obliga a Media3 a arrancar en el borde EN VIVO y no al inicio de segmentos viejos
+            exoPlayer.setMediaItem(mediaItem, C.TIME_UNSET)
+        } else {
+            exoPlayer.setMediaItem(mediaItem, startPositionMs)
+        }
         exoPlayer.prepare()
         exoPlayer.playWhenReady = true
     }
@@ -533,6 +584,18 @@ class Media3PlayerBackend(context: Context) : PlayerBackend {
 
     override fun clearError() {
         _state.value = _state.value.copy(error = null)
+    }
+
+    override fun stopImmediate() {
+        stopPositionPolling()
+        exoPlayer.stop()
+        exoPlayer.clearMediaItems()
+        _state.value = _state.value.copy(
+            isPlaying = false,
+            isBuffering = true,
+            isEnded = false,
+            error = null
+        )
     }
 
     override fun resetForNewPlayback(startPositionMs: Long) {
